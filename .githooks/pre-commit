@@ -1,0 +1,70 @@
+#!/bin/sh
+# .githooks/pre-commit — THE ONE enforcement of this template.
+#
+# Every commit must be authored AND committed as the project identity:
+# GIT_USERNAME / GIT_EMAIL from .env. Commits by any other user are
+# rejected by git itself. This is mechanical law, not a permission
+# prompt — no agent is ever asked anything; git just refuses.
+#
+# Enable with:  git config core.hooksPath .githooks
+
+set -eu
+
+ROOT="$(git rev-parse --show-toplevel)"
+ENV_FILE="$ROOT/.env"
+
+fail() {
+  echo "✖ commit rejected: $1" >&2
+  exit 1
+}
+
+[ -f "$ENV_FILE" ] || \
+  fail ".env not found — copy .env.example to .env and set GIT_USERNAME / GIT_EMAIL"
+
+# Never commit on main — work happens on feature branches, lands into dev.
+branch="$(git symbolic-ref --quiet --short HEAD || true)"
+[ "$branch" = "main" ] && \
+  fail "commits on 'main' are forbidden — work on a feature branch and land into 'dev'"
+
+. "$ENV_FILE"
+[ -n "${GIT_USERNAME:-}" ] || fail "GIT_USERNAME is not set in .env"
+[ -n "${GIT_EMAIL:-}" ]    || fail "GIT_EMAIL is not set in .env"
+
+# Identity overrides via environment are forbidden — this hook IS the guard.
+# Note: `git commit` itself exports the *resolved* identity (GIT_AUTHOR_* /
+# GIT_COMMITTER_*) into the hook environment, so name/email vars are
+# accepted only when they exactly match the project identity; anything
+# else is an override attempt and is rejected.
+for var in GIT_AUTHOR_NAME GIT_AUTHOR_EMAIL GIT_COMMITTER_NAME \
+           GIT_COMMITTER_EMAIL; do
+  eval "val=\${$var:-}"
+  [ -z "$val" ] && continue
+  case "$var" in
+    *NAME)  [ "$val" = "$GIT_USERNAME" ] || \
+      fail "$var override '$val' — must be '$GIT_USERNAME'" ;;
+    *EMAIL) [ "$val" = "$GIT_EMAIL" ]    || \
+      fail "$var override '$val' — must be '$GIT_EMAIL'" ;;
+  esac
+done
+for var in GIT_CONFIG_GLOBAL GIT_CONFIG_SYSTEM GIT_CONFIG_COUNT; do
+  eval "val=\${$var:-}"
+  [ -z "$val" ] || fail "$var override detected — the project identity is fixed"
+done
+
+git config user.name  >/dev/null 2>&1 || fail "repo-local user.name not set — set it to \$GIT_USERNAME"
+git config user.email >/dev/null 2>&1 || fail "repo-local user.email not set — set it to \$GIT_EMAIL"
+
+check() {
+  kind="$1"
+  line="$2"
+  name=$(printf '%s' "$line" | sed -e 's/ *<.*//')
+  email=$(printf '%s' "$line" | sed -n 's/.*<\([^>]*\)>.*/\1/p')
+  if [ "$name" != "$GIT_USERNAME" ] || [ "$email" != "$GIT_EMAIL" ]; then
+    fail "$kind identity is '$name <$email>' — must be '$GIT_USERNAME <$GIT_EMAIL'"
+  fi
+}
+
+check committer "$(git var GIT_COMMITTER_IDENT)"
+check author    "$(git var GIT_AUTHOR_IDENT)"
+
+exit 0

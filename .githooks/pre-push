@@ -1,0 +1,18 @@
+#!/bin/sh
+# .githooks/pre-push — pushing to main is disabled.
+# 'main' is published only by the owner's explicit manual action; no agent
+# and no routine flow updates it. Any push that would change
+# refs/heads/main on the remote (update, force, or delete) is rejected.
+
+set -eu
+
+while read -r local_ref local_sha remote_ref remote_sha; do
+  case "$remote_ref" in
+    refs/heads/main)
+      echo "✖ push to 'main' is disabled — main is updated only by the owner's explicit direction" >&2
+      exit 1
+      ;;
+  esac
+done
+
+exit 0

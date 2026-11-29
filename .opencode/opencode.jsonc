@@ -1,0 +1,66 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  // TEMPLATE PROJECT (root-agent-opencode) — copy this folder into a new
+  // project and adapt the marked places: default_agent/model/identity.
+  //
+  // Root-agent-first architecture: **root** is the default primary agent —
+  // universal full access, never asks for permission (see
+  // .opencode/agents/root.md and AGENTS.md). Other roles (concept,
+  // devops, architect, design, process, worker, tester) can be added by
+  // copying them from an instantiated project when needed.
+  "default_agent": "root",
+  // Default model for every agent (no agent sets an explicit model).
+  // ADAPT: pick the model available on your installation.
+  "model": "opencode-go/glm-5.3-flash",
+  // Allow nested subagents: OpenCode's default depth of 1 forbids a
+  // subagent from spawning children. Depth 3 covers process → worker
+  // style build loops when such roles are added.
+  "experimental": {
+    "subagent_depth": 3
+  },
+  // Shared project artifacts auto-injected into every agent's context.
+  // ADAPT: point to your own docs index when the project grows one.
+  "instructions": [],
+  "permissions": [
+    // BASELINE guardrails for any agent WITHOUT its own permission set
+    // (future roles added to an instantiated project). Root is exempt BY
+    // DESIGN: its agent config (.opencode/agents/root.md) allows everything
+    // — the crazy-agent concept, root can do ANYTHING without asking.
+    //
+    // Pushes to main carry a baseline ask rule: for non-root roles an
+    // approval is the user's explicit consent (AGENTS.md "Standing laws").
+    { "action": "shell", "resource": "git push * main", "effect": "ask" },
+    { "action": "shell", "resource": "git push * main:*", "effect": "ask" },
+    { "action": "shell", "resource": "git checkout main*", "effect": "ask" },
+    // Squash-only landings into dev (AGENTS.md "Git flow"): a feat/sub/bug
+    // branch lands as ONE commit via `git merge --squash` + a single
+    // commit; non-squash merges are denied.
+    { "action": "shell", "resource": "git merge --squash *", "effect": "allow" },
+    { "action": "shell", "resource": "git merge --no-ff *", "effect": "deny" },
+    { "action": "shell", "resource": "git merge *", "effect": "ask" },
+    // Commit identity — THE ONE requirement (AGENTS.md "Standing laws"):
+    // repo-local git config is the single source (mirrored in .env:
+    // GIT_USERNAME / GIT_EMAIL) and .githooks/pre-commit rejects commits
+    // by anyone else. These denies are defense in depth on top of the hook.
+    // ADAPT: set user.name / user.email in the repo-local git config of
+    // the instantiated project, and mirror them in .env.
+    { "action": "shell", "resource": "git config user.*", "effect": "deny" },
+    { "action": "shell", "resource": "git config --global*", "effect": "deny" },
+    { "action": "shell", "resource": "git config --local*", "effect": "deny" },
+    { "action": "shell", "resource": "git config --add*", "effect": "deny" },
+    { "action": "shell", "resource": "git config --replace*", "effect": "deny" },
+    // The narrow safe.directory exception MUST stay after the broad denies:
+    // rules are last-match-wins, and this is the documented per-machine fix
+    // (AGENTS.md "Local clones") for the "dubious ownership" git error.
+    { "action": "shell", "resource": "git config --global --add safe.directory *", "effect": "allow" },
+    { "action": "shell", "resource": "git commit --author=*", "effect": "deny" },
+    { "action": "shell", "resource": "git -c *user*", "effect": "deny" },
+    { "action": "shell", "resource": "git -c *author*", "effect": "deny" },
+    { "action": "shell", "resource": "git -c *committer*", "effect": "deny" },
+    { "action": "shell", "resource": "GIT_AUTHOR_NAME=*", "effect": "deny" },
+    { "action": "shell", "resource": "GIT_AUTHOR_EMAIL=*", "effect": "deny" },
+    { "action": "shell", "resource": "GIT_COMMITTER_NAME=*", "effect": "deny" },
+    { "action": "shell", "resource": "GIT_COMMITTER_EMAIL=*", "effect": "deny" },
+    { "action": "shell", "resource": "GIT_CONFIG_*", "effect": "deny" }
+  ]
+}

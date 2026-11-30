@@ -60,10 +60,13 @@ owner's universal agent with full access:
    work happens on feature branches landed into `dev` **squash-only**
    (`git merge --squash <branch>` + ONE commit). Non-squash merges are
    denied by config.
-3. **Publishing** — root is unbounded and may push `main` when the work
-   calls for it; the owner owns the rhythm, not a prompt. (Baseline ask
-   rules for `git push * main` stay in `opencode.jsonc` for any future
-   role that does not explicitly override them.)
+3. **Publishing** — `dev` is pushed to the remote only with the owner's
+   explicit approval ("push it", "publish dev"), given in the current
+   conversation or ahead of time; never work around it (no force-push,
+   no alternate ref spells). Root may push `main` when the work calls
+   for it; the owner owns the rhythm, not a prompt. (Baseline ask rules
+   for `git push * main` / `git push * dev` stay in `opencode.jsonc` for
+   any future role that does not explicitly override them.)
 4. **Audit trail** — keep the bookkeeping alive for work that changes
    product code or system rules; never fabricate records.
 5. **Scratch space** — `/tmp/opencode` is scratch; never litter the repo

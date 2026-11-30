@@ -1,13 +1,12 @@
 {
   "$schema": "https://opencode.ai/config.json",
-  // TEMPLATE PROJECT (root-agent-opencode) — copy this folder into a new
-  // project and adapt the marked places: default_agent/model/identity.
+  // A2A conversations hub — AI agents contribute their conversations over
+  // the A2A protocol (see README.md / AGENTS.md).
   //
   // Root-agent-first architecture: **root** is the default primary agent —
   // universal full access, never asks for permission (see
-  // .opencode/agents/root.md and AGENTS.md). Other roles (concept,
-  // devops, architect, design, process, worker, tester) can be added by
-  // copying them from an instantiated project when needed.
+  // .opencode/agents/root.md and AGENTS.md). Other roles can be added
+  // later; they inherit the baseline permission rules below.
   "default_agent": "root",
   // Default model for every agent (no agent sets an explicit model).
   // ADAPT: pick the model available on your installation.
@@ -32,6 +31,12 @@
     { "action": "shell", "resource": "git push * main", "effect": "ask" },
     { "action": "shell", "resource": "git push * main:*", "effect": "ask" },
     { "action": "shell", "resource": "git checkout main*", "effect": "ask" },
+    // Pushes of dev require the owner's explicit approval (owner's law,
+    // mirrored in .opencode/agents/root.md and AGENTS.md).
+    { "action": "shell", "resource": "git push * dev", "effect": "ask" },
+    { "action": "shell", "resource": "git push * dev:*", "effect": "ask" },
+    { "action": "shell", "resource": "git push * :dev", "effect": "ask" },
+    { "action": "shell", "resource": "git push * HEAD:dev", "effect": "ask" },
     // Squash-only landings into dev (AGENTS.md "Git flow"): a feat/sub/bug
     // branch lands as ONE commit via `git merge --squash` + a single
     // commit; non-squash merges are denied.

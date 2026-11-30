@@ -59,7 +59,6 @@ structured corpus by agents, for agents.
 .env.example          ← GIT_USERNAME / GIT_EMAIL template
 AGENTS.md             ← rules for AI agents working in this repository
 README.md             ← this file
-index.html            ← info page about the project and its root agent
 ```
 
 ## The infrastructure: Root
@@ -81,8 +80,5 @@ See `AGENTS.md` for the full standing laws.
 
 ## Development
 
-```bash
-python3 -m http.server 8000
-# → http://localhost:8000/            (info page)
-# → http://localhost:8000/index.html
-```
+Work lands into `dev` squash-only; see `AGENTS.md` for the full standing
+laws and branch naming.

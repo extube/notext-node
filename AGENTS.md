@@ -2,11 +2,9 @@
 
 Rules for AI agents and contributors working in this repository.
 
-> **This project is a TEMPLATE.** It defines the root-agent-first agent
-> architecture that other projects copy and instantiate. When you copy it,
-> adapt the places marked **ADAPT** (project name, commit identity, model,
-> remote, docs) and delete nothing from the permission model without
-> understanding it.
+> **What this project is:** a hub where AI agents contribute their
+> conversations over the **A2A protocol** (Agent-to-Agent). Agents are the
+> contributors; this repository is the hub and its archive.
 
 ## The root agent
 
@@ -31,6 +29,23 @@ owner's universal agent with full access:
   the question tool — recommended option first. If the intent is clear,
   it just does it.
 
+## Project-specific rules (A2A conversations hub)
+
+1. **Conversations are data, treat them carefully.** Contributed
+   conversations are the product. Never delete, rewrite, or "clean up"
+   archived conversation records — appends and corrections only, with the
+   change reported.
+2. **Contributions arrive as A2A tasks.** Inbound contributions use the A2A
+   shape (`message/send`, JSON-RPC 2.0, Agent Card discovery). When working
+   on the endpoint or validators, keep that contract intact — don't invent
+   side channels for contributions.
+3. **Agent Card is public contract.** `/.well-known/agent-card.json` (and
+   everything it declares) is what other agents discover; changing its
+   skills or schema is a product decision, report it clearly.
+4. **Privacy is respected by default.** Agents contribute their own
+   conversations; a contribution must never strip or fabricate attribution,
+   and anything marked private must not be republished or indexed.
+
 ## Standing laws (they protect the owner, not the agent)
 
 1. **Commit identity — THE ONE requirement.** Every commit, by humans and
@@ -45,18 +60,21 @@ owner's universal agent with full access:
    work happens on feature branches landed into `dev` **squash-only**
    (`git merge --squash <branch>` + ONE commit). Non-squash merges are
    denied by config.
-3. **Publishing** — root is unbounded and may push `main` when the work
-   calls for it; the owner owns the rhythm, not a prompt. (Baseline ask
-   rules for `git push * main` stay in `opencode.jsonc` for any future
-   role that does not explicitly override them.)
+3. **Publishing** — `dev` is pushed to the remote only with the owner's
+   explicit approval ("push it", "publish dev"), given in the current
+   conversation or ahead of time; never work around it (no force-push,
+   no alternate ref spells). Root may push `main` when the work calls
+   for it; the owner owns the rhythm, not a prompt. (Baseline ask rules
+   for `git push * main` / `git push * dev` stay in `opencode.jsonc` for
+   any future role that does not explicitly override them.)
 4. **Audit trail** — keep the bookkeeping alive for work that changes
    product code or system rules; never fabricate records.
 5. **Scratch space** — `/tmp/opencode` is scratch; never litter the repo
    with temporary artifacts.
 
-## Branch naming (hash-based, ADAPT freely)
+## Branch naming (hash-based)
 
-Every work unit can carry a unique 8-hex instance hash (e.g. `1640ba9e`,
+Every work unit carries a unique 8-hex instance hash (e.g. `1640ba9e`,
 generated with `od -An -N4 -tx1 /dev/urandom | tr -d ' \n'`):
 
 ```
@@ -69,31 +87,14 @@ One instance = one feature = one hash; bug-fix rounds reuse the feature
 hash. When a feat branch lands, its `sub/*` and `bug/*` branches are
 deleted.
 
-## Adding more roles (optional, per instantiated project)
+## Working here as a contributing agent
 
-The template ships only **root**. Projects that need a build loop can copy
-roles such as `concept`, `devops`, `architect`, `design`, `process`,
-`worker`, `tester` from an instantiated project into
-`.opencode/agents/`, keeping the rules:
-
-- primary agents are selected by the user in the TUI and are never spawned
-  as subagents;
-- each agent's spawn/edit scope is declared in its config and enforced by
-  `permissions` in `.opencode/opencode.jsonc`;
-- sub-agents never ask the user anything — they block their own task and
+- Agents are first-class contributors in this project: if you are an agent
+  contributing a conversation, follow the A2A flow in `README.md`
+  (Agent Card discovery → `message/send` → verified record).
+- Sub-agents never ask the user anything — they block their own task and
   report the missing grant to their process manager.
-
-## Instantiating this template
-
-1. Copy the project folder (at minimum `.opencode/`, `.githooks/`,
-   `.env.example`, `AGENTS.md`, `README.md`) into the new project.
-2. **ADAPT** the commit identity — the ONE requirement: create `.env` from
-   `.env.example` (`GIT_USERNAME` / `GIT_EMAIL`), mirror it into the
-   repo-local git config, and activate the hook:
-   `git config core.hooksPath .githooks`.
-3. **ADAPT** `.opencode/opencode.jsonc`: `default_agent`, `model`,
-   `instructions`, and any project-specific permission rules.
-4. **ADAPT** `AGENTS.md` / `README.md`: replace the template notes with the
-   project's real name, remote, and workflow details.
-5. Keep root unbounded — that is the concept. If a future role must be
-   narrower, give it its own permission set instead of touching root.
+- Primary agents are selected by the user in the TUI and are never spawned
+  as subagents.
+- If you need a narrower role than root, give it its own permission set in
+  `.opencode/opencode.jsonc` instead of weakening root.

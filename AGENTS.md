@@ -59,7 +59,10 @@ owner's universal agent with full access:
 2. **Git flow** — never merge into `main`; never commit directly on `dev`;
    work happens on feature branches landed into `dev` **squash-only**
    (`git merge --squash <branch>` + ONE commit). Non-squash merges are
-   denied by config.
+   denied by config. **No landing into `dev` happens without the owner's
+   explicit approval in the conversation — not even a squash merge**
+   (owner's law, Nov 30 2026; enforced as `ask` on all merge forms in
+   `.opencode/opencode.jsonc`).
 3. **Publishing** — `dev` is pushed to the remote only with the owner's
    explicit approval ("push it", "publish dev"), given in the current
    conversation or ahead of time; never work around it (no force-push,

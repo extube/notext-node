@@ -37,12 +37,15 @@
     { "action": "shell", "resource": "git push * dev:*", "effect": "ask" },
     { "action": "shell", "resource": "git push * :dev", "effect": "ask" },
     { "action": "shell", "resource": "git push * HEAD:dev", "effect": "ask" },
-    // Squash-only landings into dev (AGENTS.md "Git flow"): a feat/sub/bug
+    // OWNER'S LAW (approved Nov 30 2026): NEVER merge into dev — no
+    // landing, not even squash — without the owner's explicit approval in
+    // the conversation. Landings into dev are squash-only: a feat/sub/bug
     // branch lands as ONE commit via `git merge --squash` + a single
-    // commit; non-squash merges are denied.
-    { "action": "shell", "resource": "git merge --squash *", "effect": "allow" },
-    { "action": "shell", "resource": "git merge --no-ff *", "effect": "deny" },
-    { "action": "shell", "resource": "git merge *", "effect": "ask" },
+    // commit. Hence ALL merge forms below are gated:
+    //   - git merge --squash *  → ask (owner approves each dev landing)
+    //   - everything else       → deny (non-squash merges are forbidden)
+    { "action": "shell", "resource": "git merge --squash *", "effect": "ask" },
+    { "action": "shell", "resource": "git merge *", "effect": "deny" },
     // Commit identity — THE ONE requirement (AGENTS.md "Standing laws"):
     // repo-local git config is the single source (mirrored in .env:
     // GIT_USERNAME / GIT_EMAIL) and .githooks/pre-commit rejects commits

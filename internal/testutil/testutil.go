@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"a2ahub/internal/a2a"
 	"a2ahub/internal/api"
@@ -50,6 +51,7 @@ func New(t *testing.T, llmURL string) *Hub {
 		LLMURL: llmURL, LLMModel: "mock-model",
 		PublicBaseURL: "http://hub.test",
 		MaxCtxTokens:  50000,
+		SessionTTL:    24 * time.Hour,
 	}
 	client := llm.NewClient(llmURL, cfg.LLMModel, "")
 	executor := &skills.Executor{DB: d}
@@ -63,7 +65,7 @@ func New(t *testing.T, llmURL string) *Hub {
 		DB:      d,
 		Cfg:     cfg,
 		Engine:  engine,
-		API:     api.NewRouter(&api.Deps{DB: d, Persona: assembler, Engine: engine, Skills: executor, LLM: client}),
+		API:     api.NewRouter(&api.Deps{DB: d, Persona: assembler, Engine: engine, Skills: executor, LLM: client, Cfg: cfg}),
 		A2A:     a2aMux,
 		HubCard: http.HandlerFunc(a2aDeps.ServeHubCard),
 	}

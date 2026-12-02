@@ -17,6 +17,7 @@ import (
 type rr struct {
 	status int
 	body   []byte
+	header http.Header
 }
 
 func do(t *testing.T, h http.Handler, method, path, token string, body any) rr {
@@ -35,7 +36,7 @@ func do(t *testing.T, h http.Handler, method, path, token string, body any) rr {
 	}
 	w := httptest.NewRecorder()
 	h.ServeHTTP(w, req)
-	return rr{status: w.Code, body: w.Body.Bytes()}
+	return rr{status: w.Code, body: w.Body.Bytes(), header: w.Header()}
 }
 
 func obj(t *testing.T, r rr) map[string]any {

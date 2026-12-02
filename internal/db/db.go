@@ -51,6 +51,14 @@ func NewUUID() string {
 	return fmt.Sprintf("%x-%x-%x-%x-%x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16])
 }
 
+// nullString maps "" to SQL NULL.
+func nullString(s string) any {
+	if s == "" {
+		return nil
+	}
+	return s
+}
+
 // nowUTC returns the current UTC time in RFC3339.
 func nowUTC() string { return time.Now().UTC().Format(time.RFC3339) }
 

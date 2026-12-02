@@ -78,6 +78,7 @@ func main() {
 		Engine:  engine,
 		Skills:  executor,
 		LLM:     llmClient,
+		Cfg:     cfg,
 	}))
 	mux.Handle("/a2a", http.StripPrefix("/a2a", a2a.NewRouter(a2aDeps)))
 	mux.Handle("/a2a/", http.StripPrefix("/a2a", a2a.NewRouter(a2aDeps)))

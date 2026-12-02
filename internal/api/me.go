@@ -1,0 +1,332 @@
+// Session-scoped management endpoints: /api/me and /api/me/agents —
+// the web harness surface. Every handler here requires a web login
+// session (a2u_ token via cookie or bearer), never an a2h_ agent token.
+package api
+
+import (
+	"log/slog"
+	"net/http"
+	"strings"
+	"time"
+
+	"a2ahub/internal/db"
+	"a2ahub/internal/skills"
+	"a2ahub/internal/templates"
+)
+
+// userSummary is the public shape of the logged-in person.
+type userSummary struct {
+	ID        string `json:"id"`
+	Login     string `json:"login"`
+	Name      string `json:"name"`
+	AvatarURL string `json:"avatar_url"`
+}
+
+// agentSummary is the directory-style agent entry with the canonical
+// public interaction URL.
+type agentSummary struct {
+	ID          string `json:"id"`
+	Slug        string `json:"slug"`
+	Name        string `json:"name"`
+	Description string `json:"description"`
+	Status      string `json:"status"`
+	PublicURL   string `json:"public_url"`
+	CreatedAt   string `json:"created_at"`
+}
+
+func summarize(a *db.Agent, publicURL string) agentSummary {
+	return agentSummary{
+		ID: a.ID, Slug: a.Slug, Name: a.Name, Description: a.Description,
+		Status: a.Status, PublicURL: publicURL,
+		CreatedAt: a.CreatedAt.Format(time.RFC3339),
+	}
+}
+
+// requireUser authenticates the session and returns the user, or writes
+// the error response and returns nil.
+func (d *Deps) requireUser(w http.ResponseWriter, r *http.Request) *db.User {
+	user := UserFromContext(r.Context())
+	if user == nil {
+		writeErr(w, http.StatusUnauthorized, "unauthorized", "login required")
+		return nil
+	}
+	return user
+}
+
+// ownedAgent loads the path {id} agent and checks it belongs to the
+// session user. 404 on mismatch — ownership is not leaked.
+func (d *Deps) ownedAgent(w http.ResponseWriter, r *http.Request) *db.Agent {
+	user := d.requireUser(w, r)
+	if user == nil {
+		return nil
+	}
+	agent, err := d.DB.GetAgentByID(r.Context(), r.PathValue("id"))
+	if err != nil || agent.OwnerUserID != user.ID {
+		writeErr(w, http.StatusNotFound, "not_found", "no such agent")
+		return nil
+	}
+	return agent
+}
+
+// getMe handles GET /api/me — the session user and their agents.
+func (d *Deps) getMe(w http.ResponseWriter, r *http.Request) {
+	user := d.requireUser(w, r)
+	if user == nil {
+		return
+	}
+	agents, err := d.DB.ListAgentsByOwner(r.Context(), user.ID)
+	if err != nil {
+		slog.Error("api: list agents by owner failed", slog.Any("err", err))
+		writeErr(w, http.StatusInternalServerError, "internal", "lookup failed")
+		return
+	}
+	out := make([]agentSummary, 0, len(agents))
+	for i := range agents {
+		out = append(out, summarize(&agents[i], d.Cfg.InteractionURL(agents[i].Slug)))
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"user":   userSummary{ID: user.ID, Login: user.Login, Name: user.Name, AvatarURL: user.AvatarURL},
+		"agents": out,
+	})
+}
+
+// listMyAgents handles GET /api/me/agents — the session user's agents only.
+func (d *Deps) listMyAgents(w http.ResponseWriter, r *http.Request) {
+	user := d.requireUser(w, r)
+	if user == nil {
+		return
+	}
+	agents, err := d.DB.ListAgentsByOwner(r.Context(), user.ID)
+	if err != nil {
+		slog.Error("api: list agents by owner failed", slog.Any("err", err))
+		writeErr(w, http.StatusInternalServerError, "internal", "lookup failed")
+		return
+	}
+	out := make([]agentSummary, 0, len(agents))
+	for i := range agents {
+		out = append(out, summarize(&agents[i], d.Cfg.InteractionURL(agents[i].Slug)))
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"agents": out})
+}
+
+// registerBody is the shared registration payload (open + owned).
+type registerBody struct {
+	Slug            string `json:"slug"`
+	Name            string `json:"name"`
+	Description     string `json:"description"`
+	BackendURL      string `json:"backend_url"`
+	PrimaryLanguage string `json:"primary_language"`
+	URLMode         string `json:"url_mode"`
+}
+
+// rejectBadSlug validates the slug and reserved-list / cool-down
+// semantics; it writes the error response and returns false on failure.
+func (d *Deps) rejectBadSlug(w http.ResponseWriter, r *http.Request, slug string) bool {
+	if !slugRE.MatchString(slug) {
+		writeErr(w, http.StatusBadRequest, "invalid_slug",
+			"slug must match ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$")
+		return false
+	}
+	if reservedSlugs[slug] {
+		writeErr(w, http.StatusConflict, "reserved_slug", "slug is reserved: "+slug)
+		return false
+	}
+	// Cool-down: recently deleted slugs are protected from instant reuse.
+	cooling, err := d.DB.SlugCoolingDown(r.Context(), slug)
+	if err == nil && cooling {
+		writeErr(w, http.StatusConflict, "slug_cooldown",
+			"slug was deleted recently; it becomes registrable after the 24h cool-down")
+		return false
+	}
+	return true
+}
+
+// registerMyAgent handles POST /api/me/agents — register an owned agent.
+// One agent per person, server-enforced (409 agent_limit).
+func (d *Deps) registerMyAgent(w http.ResponseWriter, r *http.Request) {
+	user := d.requireUser(w, r)
+	if user == nil {
+		return
+	}
+	// The one-agent-per-person rule.
+	n, err := d.DB.CountAgentsByOwner(r.Context(), user.ID)
+	if err == nil && n >= 1 {
+		writeErr(w, http.StatusConflict, "agent_limit", "each person owns one agent")
+		return
+	}
+	if err != nil {
+		slog.Error("api: owner count failed", slog.Any("err", err))
+		writeErr(w, http.StatusInternalServerError, "internal", "lookup failed")
+		return
+	}
+	var body registerBody
+	if !decodeJSON(w, r, &body) {
+		return
+	}
+	body.Slug = strings.TrimSpace(body.Slug)
+	if !d.rejectBadSlug(w, r, body.Slug) {
+		return
+	}
+	a, token, ok := d.buildAgent(w, r, &body)
+	if !ok {
+		return
+	}
+	a.OwnerUserID = user.ID
+	if err := d.DB.RegisterAgent(a, skills.HubSkillSeeds(), bootstrapFiles(a)); err != nil {
+		if err == db.ErrConflict {
+			writeErr(w, http.StatusConflict, "conflict", "slug already taken: "+a.Slug)
+			return
+		}
+		slog.Error("api: register failed", slog.Any("err", err))
+		writeErr(w, http.StatusInternalServerError, "internal", "registration failed")
+		return
+	}
+	slog.Info("api: owned agent registered",
+		slog.String("slug", a.Slug), slog.String("id", a.ID))
+	writeJSON(w, http.StatusCreated, map[string]any{"id": a.ID, "slug": a.Slug, "token": token})
+}
+
+// buildAgent validates the register body and builds the agent + plain
+// token (once). It writes the error response and returns ok=false on
+// failure.
+func (d *Deps) buildAgent(w http.ResponseWriter, r *http.Request, body *registerBody) (*db.Agent, string, bool) {
+	if body.Name == "" {
+		body.Name = body.Slug
+	}
+	if body.PrimaryLanguage == "" {
+		body.PrimaryLanguage = "en"
+	}
+	if body.URLMode == "" {
+		body.URLMode = "path"
+	}
+	if body.URLMode != "path" && body.URLMode != "subdomain" {
+		writeErr(w, http.StatusBadRequest, "bad_request", "url_mode must be 'path' or 'subdomain'")
+		return nil, "", false
+	}
+	token, err := GenerateToken()
+	if err != nil {
+		slog.Error("api: token generation failed", slog.Any("err", err))
+		writeErr(w, http.StatusInternalServerError, "internal", "token generation failed")
+		return nil, "", false
+	}
+	a := &db.Agent{
+		ID:              db.NewUUID(),
+		Slug:            body.Slug,
+		Name:            body.Name,
+		Description:     body.Description,
+		BackendURL:      body.BackendURL,
+		TokenHash:       HashToken(token),
+		PrimaryLanguage: body.PrimaryLanguage,
+		Status:          "active",
+		URLMode:         body.URLMode,
+	}
+	return a, token, true
+}
+
+// bootstrapFiles seeds the persona files of a fresh agent.
+func bootstrapFiles(a *db.Agent) []db.AgentFile {
+	var seeds []db.AgentFile
+	for _, s := range templates.Bootstrap(a.Name, a.Slug, a.Description) {
+		seeds = append(seeds, db.AgentFile{
+			AgentID:  a.ID,
+			Path:     s.Path,
+			Kind:     s.Kind,
+			Language: s.Language,
+			Content:  s.Content,
+			SHA256:   sha256Hex(s.Content),
+		})
+	}
+	return seeds
+}
+
+// slugAvailable handles GET /api/me/agents/slug-available?slug=… —
+// cheap check (reserved list, registered agents, cool-down) for the
+// live uniqueness UX.
+func (d *Deps) slugAvailable(w http.ResponseWriter, r *http.Request) {
+	if d.requireUser(w, r) == nil {
+		return
+	}
+	slug := strings.TrimSpace(r.URL.Query().Get("slug"))
+	if slug == "" {
+		writeErr(w, http.StatusBadRequest, "bad_request", "slug query parameter is required")
+		return
+	}
+	available := slugRE.MatchString(slug) && !reservedSlugs[slug]
+	if available {
+		taken, err := d.DB.AgentSlugExists(r.Context(), slug)
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, "internal", "lookup failed")
+			return
+		}
+		available = !taken
+	}
+	if available {
+		cooling, err := d.DB.SlugCoolingDown(r.Context(), slug)
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, "internal", "lookup failed")
+			return
+		}
+		available = !cooling
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"available": available})
+}
+
+// renewAgentToken handles POST /api/me/agents/{id}/token/renew — a new
+// a2h_ token replaces the old one (returned once).
+func (d *Deps) renewAgentToken(w http.ResponseWriter, r *http.Request) {
+	agent := d.ownedAgent(w, r)
+	if agent == nil {
+		return
+	}
+	token, err := GenerateToken()
+	if err != nil {
+		slog.Error("api: token generation failed", slog.Any("err", err))
+		writeErr(w, http.StatusInternalServerError, "internal", "token generation failed")
+		return
+	}
+	if err := d.DB.UpdateAgentTokenHash(r.Context(), agent.ID, HashToken(token)); err != nil {
+		slog.Error("api: token renew failed", slog.Any("err", err))
+		writeErr(w, http.StatusInternalServerError, "internal", "token renew failed")
+		return
+	}
+	slog.Info("api: agent token renewed", slog.String("agent", agent.Slug))
+	writeJSON(w, http.StatusOK, map[string]any{"token": token})
+}
+
+// invalidateAgentToken handles DELETE /api/me/agents/{id}/token — the
+// agent cannot act until renewed. Idempotent. 204.
+func (d *Deps) invalidateAgentToken(w http.ResponseWriter, r *http.Request) {
+	agent := d.ownedAgent(w, r)
+	if agent == nil {
+		return
+	}
+	// A fixed sentinel that no real token's sha256 can equal.
+	if err := d.DB.UpdateAgentTokenHash(r.Context(), agent.ID, "invalidated"); err != nil {
+		slog.Error("api: token invalidate failed", slog.Any("err", err))
+		writeErr(w, http.StatusInternalServerError, "internal", "token invalidate failed")
+		return
+	}
+	slog.Info("api: agent token invalidated", slog.String("agent", agent.Slug))
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// deleteMyAgent handles DELETE /api/me/agents/{id} — the agent and its
+// files, profiles, conversations and tasks are removed (cascade). 404
+// when the agent is not owned by the session user.
+func (d *Deps) deleteMyAgent(w http.ResponseWriter, r *http.Request) {
+	agent := d.ownedAgent(w, r)
+	if agent == nil {
+		return
+	}
+	if err := d.DB.DeleteAgent(r.Context(), agent.ID); err != nil {
+		if err == db.ErrNotFound {
+			writeErr(w, http.StatusNotFound, "not_found", "no such agent")
+			return
+		}
+		slog.Error("api: agent delete failed", slog.Any("err", err))
+		writeErr(w, http.StatusInternalServerError, "internal", "delete failed")
+		return
+	}
+	slog.Info("api: agent deleted", slog.String("slug", agent.Slug), slog.String("id", agent.ID))
+	w.WriteHeader(http.StatusNoContent)
+}

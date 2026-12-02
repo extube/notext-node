@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 )
 
 // chdirTemp moves the test into a temp dir so config.Load cannot walk up
@@ -94,6 +95,69 @@ func TestLoadInvalidBudget(t *testing.T) {
 	t.Setenv("A2A_HUB_MAX_CTX_TOKENS", "-5")
 	if _, err := Load(); err == nil {
 		t.Fatal("Load with negative budget should fail")
+	}
+}
+
+func TestWebHarnessConfig(t *testing.T) {
+	chdirTemp(t)
+	t.Setenv("A2A_HUB_GH_CLIENT_ID", "cid")
+	t.Setenv("A2A_HUB_GH_CLIENT_SECRET", "secret")
+	t.Setenv("A2A_HUB_SESSION_TTL", "7d")
+	t.Setenv("A2A_HUB_PUBLIC_URL", "https://notext.me/")
+	t.Setenv("A2A_HUB_A2A_BASE_URL", "https://a2a.notext.me/")
+	t.Setenv("A2A_HUB_GH_BASE_URL", "https://github.example/")
+	t.Setenv("A2A_HUB_GH_API_URL", "https://api.github.example/")
+	t.Setenv("PUBLIC_BASE_URL", "https://hub.example.com")
+
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.GHClientID != "cid" || cfg.GHClientSecret != "secret" {
+		t.Errorf("GitHub OAuth app not loaded: %+v", cfg)
+	}
+	if cfg.SessionTTL != 7*24*time.Hour {
+		t.Errorf("SessionTTL = %v, want 7d", cfg.SessionTTL)
+	}
+	// Trailing slashes are trimmed like PUBLIC_BASE_URL.
+	if cfg.PublicURLBase != "https://notext.me" || cfg.A2ABaseURL != "https://a2a.notext.me" {
+		t.Errorf("URL trimming: %q %q", cfg.PublicURLBase, cfg.A2ABaseURL)
+	}
+	if cfg.GHBaseURL != "https://github.example" || cfg.GHAPIURL != "https://api.github.example" {
+		t.Errorf("GitHub base URLs: %q %q", cfg.GHBaseURL, cfg.GHAPIURL)
+	}
+	// InteractionURL prefers the A2A base; LoginBase prefers PUBLIC_URL.
+	if got := cfg.InteractionURL("bob"); got != "https://a2a.notext.me/bob" {
+		t.Errorf("InteractionURL = %q", got)
+	}
+	if got := cfg.LoginBase(); got != "https://notext.me" {
+		t.Errorf("LoginBase = %q", got)
+	}
+}
+
+func TestSessionTTLOverrides(t *testing.T) {
+	chdirTemp(t)
+	for _, tc := range []struct {
+		env  string
+		want time.Duration
+	}{
+		{"", 30 * 24 * time.Hour},   // default 30d
+		{"720h", 720 * time.Hour},   // Go duration
+		{"43200m", 720 * time.Hour}, // Go duration
+		{"86164s", 86164 * time.Second},
+	} {
+		t.Setenv("A2A_HUB_SESSION_TTL", tc.env)
+		cfg, err := Load()
+		if err != nil {
+			t.Fatalf("Load(%q): %v", tc.env, err)
+		}
+		if cfg.SessionTTL != tc.want {
+			t.Errorf("SessionTTL(%q) = %v, want %v", tc.env, cfg.SessionTTL, tc.want)
+		}
+	}
+	t.Setenv("A2A_HUB_SESSION_TTL", "nonsense")
+	if _, err := Load(); err == nil {
+		t.Fatal("bad TTL must fail to load")
 	}
 }
 

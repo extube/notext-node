@@ -18,16 +18,23 @@ import (
 // TokenPrefix prefixes every generated API token.
 const TokenPrefix = "a2h_"
 
-type agentKey struct{}
-
-// GenerateToken returns a fresh `a2h_` token (32 random bytes, base64url,
-// 43 characters).
-func GenerateToken() (string, error) {
+// randomTokenRaw returns 32 random bytes as base64url (43 characters).
+func randomTokenRaw() (string, error) {
 	var b [32]byte
 	if _, err := rand.Read(b[:]); err != nil {
 		return "", err
 	}
-	return TokenPrefix + base64.RawURLEncoding.EncodeToString(b[:]), nil
+	return base64.RawURLEncoding.EncodeToString(b[:]), nil
+}
+
+// GenerateToken returns a fresh `a2h_` token (32 random bytes, base64url,
+// 43 characters).
+func GenerateToken() (string, error) {
+	raw, err := randomTokenRaw()
+	if err != nil {
+		return "", err
+	}
+	return TokenPrefix + raw, nil
 }
 
 // HashToken returns the hex sha256 of the full token string.
@@ -48,6 +55,8 @@ func ValidTokenShape(s string) bool {
 	_, err := base64.RawURLEncoding.DecodeString(rest)
 	return err == nil
 }
+
+type agentKey struct{}
 
 // AgentFromContext returns the authenticated agent, or nil.
 func AgentFromContext(ctx context.Context) *db.Agent {

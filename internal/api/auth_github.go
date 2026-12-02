@@ -1,0 +1,297 @@
+// GitHub OAuth login for the web harness (A2A_HUB_GH_CLIENT_ID/SECRET).
+//
+//	GET /api/auth/github/start    → 302 to the GitHub authorize URL
+//	                               (+ signed short-lived state cookie)
+//	GET /api/auth/github/callback → code exchange, user upsert,
+//	                               session cookie + JSON fallback
+//
+// /api/auth/* is rate-limited per client IP.
+package api
+
+import (
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"io"
+	"log/slog"
+	"net"
+	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+)
+
+// oauthStateTTL bounds the CSRF state cookie lifetime.
+const oauthStateTTL = 10 * time.Minute
+
+// githubConfigured reports whether the GitHub OAuth app is set up.
+func (d *Deps) githubConfigured() bool {
+	return d.Cfg != nil && d.Cfg.GHClientID != "" && d.Cfg.GHClientSecret != ""
+}
+
+// stateHMAC signs CSRF state values (key derived from the client secret).
+func (d *Deps) stateHMAC(payload string) string {
+	key := sha256.Sum256([]byte("a2a-hub-oauth-state|" + d.Cfg.GHClientSecret))
+	mac := hmac.New(sha256.New, key[:])
+	mac.Write([]byte(payload))
+	return hex.EncodeToString(mac.Sum(nil))
+}
+
+// signState returns "<nonce>.<exp>.<sig>".
+func (d *Deps) signState() (string, error) {
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "", err
+	}
+	nonce := hex.EncodeToString(b[:])
+	payload := nonce + "." + strconv.FormatInt(time.Now().Add(oauthStateTTL).Unix(), 10)
+	return payload + "." + d.stateHMAC(payload), nil
+}
+
+// checkState validates the signed state (HMAC + expiry) and that the
+// query value matches the cookie value.
+func (d *Deps) checkState(cookie, query string) bool {
+	if cookie == "" || subtle.ConstantTimeCompare([]byte(cookie), []byte(query)) != 1 {
+		return false
+	}
+	parts := strings.Split(cookie, ".")
+	if len(parts) != 3 {
+		return false
+	}
+	payload := parts[0] + "." + parts[1]
+	if subtle.ConstantTimeCompare([]byte(d.stateHMAC(payload)), []byte(parts[2])) != 1 {
+		return false
+	}
+	exp, err := strconv.ParseInt(parts[1], 10, 64)
+	return err == nil && exp > time.Now().Unix()
+}
+
+// githubStart handles GET /api/auth/github/start: 302 to GitHub with a
+// signed state cookie.
+func (d *Deps) githubStart(w http.ResponseWriter, r *http.Request) {
+	if !d.githubConfigured() {
+		writeErr(w, http.StatusServiceUnavailable, "not_configured",
+			"GitHub login is not configured (A2A_HUB_GH_CLIENT_ID/SECRET)")
+		return
+	}
+	state, err := d.signState()
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "internal", "state generation failed")
+		return
+	}
+	http.SetCookie(w, &http.Cookie{
+		Name:     oauthStateCookie,
+		Value:    state,
+		Path:     "/",
+		MaxAge:   int(oauthStateTTL / time.Second),
+		HttpOnly: true,
+		Secure:   d.secureCookies(),
+		SameSite: http.SameSiteLaxMode,
+	})
+	q := url.Values{}
+	q.Set("client_id", d.Cfg.GHClientID)
+	q.Set("scope", "read:user")
+	q.Set("state", state)
+	http.Redirect(w, r, d.Cfg.GHBaseURL+"/login/oauth/authorize?"+q.Encode(), http.StatusFound)
+}
+
+// githubCallback handles GET /api/auth/github/callback?code&state.
+func (d *Deps) githubCallback(w http.ResponseWriter, r *http.Request) {
+	if !d.githubConfigured() {
+		writeErr(w, http.StatusServiceUnavailable, "not_configured",
+			"GitHub login is not configured (A2A_HUB_GH_CLIENT_ID/SECRET)")
+		return
+	}
+	code := r.URL.Query().Get("code")
+	state := r.URL.Query().Get("state")
+	cookieState := ""
+	if c, err := r.Cookie(oauthStateCookie); err == nil {
+		cookieState = c.Value
+	}
+	if code == "" || !d.checkState(cookieState, state) {
+		writeErr(w, http.StatusBadRequest, "invalid_state", "missing or invalid OAuth state")
+		return
+	}
+
+	// Exchange the one-time code for an access token.
+	ghToken, err := d.exchangeCode(r, code)
+	if err != nil {
+		slog.Error("api: github token exchange failed", slog.Any("err", err))
+		writeErr(w, http.StatusBadGateway, "github_exchange_failed", "GitHub token exchange failed")
+		return
+	}
+
+	// Fetch the GitHub user profile.
+	var ghUser struct {
+		ID        int64  `json:"id"`
+		Login     string `json:"login"`
+		Name      string `json:"name"`
+		AvatarURL string `json:"avatar_url"`
+	}
+	if err := d.githubGetJSON(r, "/user", ghToken, &ghUser); err != nil || ghUser.ID == 0 {
+		slog.Error("api: github user fetch failed", slog.Any("err", err))
+		writeErr(w, http.StatusBadGateway, "github_profile_failed", "GitHub profile fetch failed")
+		return
+	}
+
+	// Upsert the user, mint the session, set the cookie, answer JSON.
+	user, err := d.DB.UpsertUserByGitHubID(r.Context(), ghUser.ID, ghUser.Login, ghUser.Name, ghUser.AvatarURL)
+	if err != nil {
+		slog.Error("api: user upsert failed", slog.Any("err", err))
+		writeErr(w, http.StatusInternalServerError, "internal", "login failed")
+		return
+	}
+	token, err := GenerateSessionToken()
+	if err != nil {
+		slog.Error("api: session token generation failed", slog.Any("err", err))
+		writeErr(w, http.StatusInternalServerError, "internal", "token generation failed")
+		return
+	}
+	if err := d.DB.CreateSession(r.Context(), HashToken(token), user.ID,
+		time.Now().Add(d.Cfg.SessionTTL)); err != nil {
+		slog.Error("api: session create failed", slog.Any("err", err))
+		writeErr(w, http.StatusInternalServerError, "internal", "session creation failed")
+		return
+	}
+	d.setSessionCookie(w, token)
+	// The access token is used once and discarded; it is never stored.
+	writeJSON(w, http.StatusOK, map[string]any{
+		"token": token,
+		"user":  map[string]any{"id": user.ID, "login": user.Login, "name": user.Name, "avatar_url": user.AvatarURL},
+	})
+}
+
+// exchangeCode trades the one-time OAuth code for a GitHub access token.
+func (d *Deps) exchangeCode(r *http.Request, code string) (string, error) {
+	form := url.Values{}
+	form.Set("client_id", d.Cfg.GHClientID)
+	form.Set("client_secret", d.Cfg.GHClientSecret)
+	form.Set("code", code)
+	req, err := http.NewRequestWithContext(r.Context(), http.MethodPost,
+		d.Cfg.GHBaseURL+"/login/oauth/access_token", strings.NewReader(form.Encode()))
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("Accept", "application/json")
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	resp, err := githubHTTPClient.Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		return "", err
+	}
+	var out struct {
+		AccessToken string `json:"access_token"`
+		Error       string `json:"error"`
+		Description string `json:"error_description"`
+	}
+	if resp.StatusCode != http.StatusOK || json.Unmarshal(body, &out) != nil {
+		return "", fmt.Errorf("github: status %d body %.200s", resp.StatusCode, body)
+	}
+	if out.Error != "" || out.AccessToken == "" {
+		return "", fmt.Errorf("github: %s: %s", out.Error, out.Description)
+	}
+	return out.AccessToken, nil
+}
+
+// githubGetJSON fetches one GitHub API path with the user token.
+func (d *Deps) githubGetJSON(r *http.Request, path, token string, out any) error {
+	req, err := http.NewRequestWithContext(r.Context(), http.MethodGet, d.Cfg.GHAPIURL+path, nil)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Accept", "application/vnd.github+json")
+	req.Header.Set("Authorization", "Bearer "+token)
+	resp, err := githubHTTPClient.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		return err
+	}
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("github api: status %d body %.200s", resp.StatusCode, body)
+	}
+	return json.Unmarshal(body, out)
+}
+
+// githubHTTPClient bounds GitHub round-trips.
+var githubHTTPClient = &http.Client{Timeout: 15 * time.Second}
+
+// --- per-IP rate limiting for /api/auth/* ---
+
+type visitor struct {
+	tokens float64
+	last   time.Time
+}
+
+type limiter struct {
+	mu       sync.Mutex
+	buckets  map[string]*visitor
+	capacity float64
+	refill   time.Duration
+}
+
+func newLimiter(capacity float64, refill time.Duration) *limiter {
+	return &limiter{buckets: map[string]*visitor{}, capacity: capacity, refill: refill}
+}
+
+// allow consumes one token for key; false = rate limited.
+func (l *limiter) allow(key string) bool {
+	now := time.Now()
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	// Periodic pruning keeps the map bounded.
+	if len(l.buckets) > 4096 {
+		for k, v := range l.buckets {
+			if now.Sub(v.last) > time.Hour {
+				delete(l.buckets, k)
+			}
+		}
+	}
+	v, ok := l.buckets[key]
+	if !ok {
+		v = &visitor{tokens: l.capacity, last: now}
+		l.buckets[key] = v
+	}
+	v.tokens += now.Sub(v.last).Seconds() / l.refill.Seconds()
+	if v.tokens > l.capacity {
+		v.tokens = l.capacity
+	}
+	v.last = now
+	if v.tokens < 1 {
+		return false
+	}
+	v.tokens--
+	return true
+}
+
+// authLimiter allows bursts of 10, refilling one request per 6 seconds
+// (~10 requests per minute per IP).
+
+// limit guards a /api/auth/* handler per client IP.
+func (d *Deps) limit(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		key, _, err := net.SplitHostPort(r.RemoteAddr)
+		if err != nil {
+			key = r.RemoteAddr
+		}
+		if !d.authLimiter.allow(key) {
+			w.Header().Set("Retry-After", "10")
+			writeErr(w, http.StatusTooManyRequests, "rate_limited", "too many auth requests")
+			return
+		}
+		next(w, r)
+	}
+}

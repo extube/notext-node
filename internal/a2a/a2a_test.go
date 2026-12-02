@@ -124,6 +124,142 @@ func TestTenantCardShape(t *testing.T) {
 	}
 }
 
+func TestTenantCardUsesA2ABaseURL(t *testing.T) {
+	// A2A_HUB_A2A_BASE_URL set → the card advertises the canonical
+	// interaction URL a2a.domain/{slug}, not the path form.
+	mock := testutil.NewMockLLM(t, "ok")
+	hub := testutil.New(t, mock.URL())
+	hub.Cfg.A2ABaseURL = "https://a2a.hub.test"
+	registerViaAPI(t, hub, "bob", "")
+
+	code, card := get(t, hub.A2A, "/a2a/bob/.well-known/agent-card.json")
+	if code != http.StatusOK {
+		t.Fatalf("tenant card: %d", code)
+	}
+	iface := card["supportedInterfaces"].([]any)[0].(map[string]any)
+	if iface["url"] != "https://a2a.hub.test/bob" {
+		t.Errorf("tenant card url: %v", iface["url"])
+	}
+
+	// The hub card uses the A2A base as-is.
+	code, card = get(t, hub.HubCard, "/.well-known/agent-card.json")
+	if code != http.StatusOK {
+		t.Fatalf("hub card: %d", code)
+	}
+	iface = card["supportedInterfaces"].([]any)[0].(map[string]any)
+	if iface["url"] != "https://a2a.hub.test" {
+		t.Errorf("hub card url: %v", iface["url"])
+	}
+
+	// Without the override the path form is used (compatibility).
+	hub.Cfg.A2ABaseURL = ""
+	code, card = get(t, hub.A2A, "/a2a/bob/.well-known/agent-card.json")
+	iface = card["supportedInterfaces"].([]any)[0].(map[string]any)
+	if code != http.StatusOK || iface["url"] != "http://hub.test/a2a/bob" {
+		t.Errorf("path-form fallback: %d %v", code, iface["url"])
+	}
+}
+
+func TestMessageSendHostHeaderTenant(t *testing.T) {
+	// POST /a2a with no path slug: the tenant is resolved from the Host
+	// header (nginx proxy preserving Host).
+	mock := testutil.NewMockLLM(t, "ok")
+	hub := testutil.New(t, mock.URL())
+	registerViaAPI(t, hub, "hosty", "")
+
+	b, _ := json.Marshal(map[string]any{
+		"jsonrpc": "2.0", "id": 1, "method": "message/send",
+		"params": map[string]any{
+			"message": map[string]any{"role": "agent", "parts": []map[string]any{{"kind": "text", "text": "via host"}}},
+		},
+	})
+	req := httptest.NewRequest(http.MethodPost, "/a2a/", bytes.NewReader(b))
+	req.Host = "hosty.hub.test"
+	w := httptest.NewRecorder()
+	hub.A2A.ServeHTTP(w, req)
+	var resp map[string]any
+	_ = json.Unmarshal(w.Body.Bytes(), &resp)
+	if w.Code != http.StatusOK || resp["error"] != nil {
+		t.Fatalf("host-tenant rpc: %d %v", w.Code, resp["error"])
+	}
+	task := resp["result"].(map[string]any)
+	if task["status"].(map[string]any)["state"] != "completed" {
+		t.Errorf("task: %v", task["status"])
+	}
+
+	// Unknown host label → -32003.
+	req = httptest.NewRequest(http.MethodPost, "/a2a/", bytes.NewReader(b))
+	req.Host = "ghost.hub.test"
+	w = httptest.NewRecorder()
+	hub.A2A.ServeHTTP(w, req)
+	_ = json.Unmarshal(w.Body.Bytes(), &resp)
+	if resp["error"].(map[string]any)["code"].(float64) != -32003 {
+		t.Errorf("ghost host: %v", resp)
+	}
+
+	// localhost Host → no tenant from Host; body tenant wins.
+	bodyTenant, _ := json.Marshal(map[string]any{
+		"jsonrpc": "2.0", "id": 2, "method": "message/send",
+		"params": map[string]any{
+			"tenant":  "hosty",
+			"message": map[string]any{"role": "agent", "parts": []map[string]any{{"kind": "text", "text": "via body"}}},
+		},
+	})
+	req = httptest.NewRequest(http.MethodPost, "/a2a/", bytes.NewReader(bodyTenant))
+	req.Host = "localhost:8080"
+	w = httptest.NewRecorder()
+	hub.A2A.ServeHTTP(w, req)
+	resp = nil
+	_ = json.Unmarshal(w.Body.Bytes(), &resp)
+	if resp["error"] != nil {
+		t.Errorf("body tenant: %v", resp["error"])
+	}
+}
+
+func TestDeclaredSenderRecorded(t *testing.T) {
+	// metadata.from (sender slug) is attributed to the task for the
+	// public interaction graph.
+	mock := testutil.NewMockLLM(t, "ok")
+	hub := testutil.New(t, mock.URL())
+	registerViaAPI(t, hub, "sender", "")
+	registerViaAPI(t, hub, "receiver", "")
+
+	code, resp := send(t, hub.A2A, "/a2a/receiver", map[string]any{
+		"role": "agent", "metadata": map[string]any{"from": "sender"},
+		"parts": []map[string]any{{"kind": "text", "text": "hello"}},
+	})
+	if code != http.StatusOK || resp["error"] != nil {
+		t.Fatalf("send: %d %v", code, resp["error"])
+	}
+	taskID := resp["result"].(map[string]any)["id"].(string)
+
+	var senderAgent string
+	if err := hub.DB.QueryRow(`SELECT sender_agent_id FROM tasks WHERE id = ?`, taskID).Scan(&senderAgent); err != nil {
+		t.Fatal(err)
+	}
+	var senderSlug string
+	if err := hub.DB.QueryRow(`SELECT slug FROM agents WHERE id = ?`, senderAgent).Scan(&senderSlug); err != nil {
+		t.Fatalf("sender not attributed: %v", err)
+	}
+	if senderSlug != "sender" {
+		t.Errorf("sender slug = %q", senderSlug)
+	}
+
+	// Unknown sender slugs are not attributed.
+	code, resp = send(t, hub.A2A, "/a2a/receiver", map[string]any{
+		"role": "agent", "metadata": map[string]any{"from": "nobody"},
+		"parts": []map[string]any{{"kind": "text", "text": "x"}},
+	})
+	taskID = resp["result"].(map[string]any)["id"].(string)
+	var sender any
+	if err := hub.DB.QueryRow(`SELECT sender_agent_id FROM tasks WHERE id = ?`, taskID).Scan(&sender); err != nil {
+		t.Fatal(err)
+	}
+	if sender != nil {
+		t.Errorf("unknown sender attributed: %v", sender)
+	}
+}
+
 func TestMessageSendHostedReplyAndTasksGet(t *testing.T) {
 	// B is hub-hosted: reply via mock LLM.
 	mock := testutil.NewMockLLM(t,

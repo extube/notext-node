@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/joho/godotenv"
 )
@@ -35,6 +36,30 @@ type Config struct {
 	// used in Agent Card URLs (PUBLIC_BASE_URL). When empty,
 	// "http://<host:addr-host>:<port>" is derived from Addr.
 	PublicBaseURL string
+	// A2ABaseURL is the canonical A2A interaction base URL
+	// (A2A_HUB_A2A_BASE_URL, e.g. "https://a2a.notext.me"). When set,
+	// agent card URLs are composed as A2ABaseURL + "/" + slug (the
+	// subdomain-abstraction URL nginx maps to /a2a/{slug}); when empty
+	// the path form PublicBaseURL + "/a2a/" + slug is used.
+	A2ABaseURL string
+	// GHClientID / GHClientSecret are the GitHub OAuth app credentials
+	// (A2A_HUB_GH_CLIENT_ID / A2A_HUB_GH_CLIENT_SECRET). When empty,
+	// the GitHub login endpoints answer 503 not_configured.
+	GHClientID     string
+	GHClientSecret string
+	// GHBaseURL / GHAPIURL are the GitHub OAuth / API base URLs
+	// (A2A_HUB_GH_BASE_URL, A2A_HUB_GH_API_URL). Defaults are
+	// https://github.com and https://api.github.com; they exist so
+	// tests (and GitHub Enterprise) can point elsewhere.
+	GHBaseURL string
+	GHAPIURL  string
+	// SessionTTL is the lifetime of a web login session
+	// (A2A_HUB_SESSION_TTL, default 30d; accepts Go durations and "Nd").
+	SessionTTL time.Duration
+	// PublicURLBase is the externally reachable base URL used for the
+	// OAuth callback and session cookies (A2A_HUB_PUBLIC_URL); when
+	// empty PublicBaseURL is used.
+	PublicURLBase string
 }
 
 // Load reads configuration: it first loads .env (walking up from the
@@ -46,14 +71,25 @@ func Load() (*Config, error) {
 	}
 
 	cfg := &Config{
-		Addr:          envOr("A2A_HUB_ADDR", "0.0.0.0:8080"),
-		DBPath:        envOr("A2A_HUB_DB", "tasks.db"),
-		LLMURL:        strings.TrimRight(envOr("A2A_HUB_LLM_URL", "http://localhost:8000/v1"), "/"),
-		LLMModel:      envOr("A2A_HUB_LLM_MODEL", "qwen-agent"),
-		LLMAPIKey:     envOr("A2A_HUB_LLM_API_KEY", ""),
-		MaxCtxTokens:  envIntOr("A2A_HUB_MAX_CTX_TOKENS", 50000),
-		PublicBaseURL: strings.TrimRight(envOr("PUBLIC_BASE_URL", ""), "/"),
+		Addr:           envOr("A2A_HUB_ADDR", "0.0.0.0:8080"),
+		DBPath:         envOr("A2A_HUB_DB", "tasks.db"),
+		LLMURL:         strings.TrimRight(envOr("A2A_HUB_LLM_URL", "http://localhost:8000/v1"), "/"),
+		LLMModel:       envOr("A2A_HUB_LLM_MODEL", "qwen-agent"),
+		LLMAPIKey:      envOr("A2A_HUB_LLM_API_KEY", ""),
+		MaxCtxTokens:   envIntOr("A2A_HUB_MAX_CTX_TOKENS", 50000),
+		PublicBaseURL:  strings.TrimRight(envOr("PUBLIC_BASE_URL", ""), "/"),
+		A2ABaseURL:     strings.TrimRight(envOr("A2A_HUB_A2A_BASE_URL", ""), "/"),
+		GHClientID:     envOr("A2A_HUB_GH_CLIENT_ID", ""),
+		GHClientSecret: envOr("A2A_HUB_GH_CLIENT_SECRET", ""),
+		GHBaseURL:      strings.TrimRight(envOr("A2A_HUB_GH_BASE_URL", "https://github.com"), "/"),
+		GHAPIURL:       strings.TrimRight(envOr("A2A_HUB_GH_API_URL", "https://api.github.com"), "/"),
+		PublicURLBase:  strings.TrimRight(envOr("A2A_HUB_PUBLIC_URL", ""), "/"),
 	}
+	ttl, err := parseTTL(envOr("A2A_HUB_SESSION_TTL", "30d"))
+	if err != nil {
+		return nil, err
+	}
+	cfg.SessionTTL = ttl
 	if cfg.PublicBaseURL == "" {
 		cfg.PublicBaseURL = "http://" + cfg.Addr
 	}
@@ -65,6 +101,51 @@ func Load() (*Config, error) {
 
 // PublicURL returns the public URL of the given path, e.g. PublicURL("/a2a/bob").
 func (c *Config) PublicURL(path string) string { return c.PublicBaseURL + path }
+
+// LoginBase returns the base URL used for the OAuth callback and session
+// cookies: A2A_HUB_PUBLIC_URL when set, PublicBaseURL otherwise.
+func (c *Config) LoginBase() string {
+	if c.PublicURLBase != "" {
+		return c.PublicURLBase
+	}
+	return c.PublicBaseURL
+}
+
+// InteractionURL returns the canonical A2A interaction URL of one agent
+// slug: A2ABaseURL + "/" + slug when A2A_HUB_A2A_BASE_URL is set (the
+// nginx subdomain abstraction), else the path form
+// PublicBaseURL + "/a2a/" + slug.
+func (c *Config) InteractionURL(slug string) string {
+	if c.A2ABaseURL != "" {
+		return c.A2ABaseURL + "/" + slug
+	}
+	return c.PublicBaseURL + "/a2a/" + slug
+}
+
+// parseTTL parses a TTL value: Go duration syntax ("720h", "12h30m")
+// or "<n>d" / "<n>h" / "<n>m" / "<n>s" (plain integers are seconds).
+func parseTTL(v string) (time.Duration, error) {
+	v = strings.TrimSpace(v)
+	if v == "" {
+		return 0, fmt.Errorf("config: empty TTL value")
+	}
+	if d, err := time.ParseDuration(v); err == nil {
+		return d, nil
+	}
+	if n, err := strconv.Atoi(v); err == nil {
+		return time.Duration(n) * time.Second, nil
+	}
+	unit := v[len(v)-1]
+	if n, err := strconv.Atoi(v[:len(v)-1]); err == nil {
+		switch unit {
+		case 'd':
+			return time.Duration(n) * 24 * time.Hour, nil
+		case 'h', 'm', 's':
+			return time.ParseDuration(strconv.Itoa(n) + string(unit))
+		}
+	}
+	return 0, fmt.Errorf("config: bad TTL value %q (use e.g. 30d, 720h)", v)
+}
 
 // loadDotEnv looks for a .env file in the working directory (and its
 // parents, up to the filesystem root) and loads it if present. A missing

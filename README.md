@@ -30,14 +30,15 @@ cmd/server      entrypoint (wiring, graceful shutdown)
 cmd/migrate     standalone migration runner
 internal/
   config        A2A_HUB_* env config (+ .env via godotenv)
-  db            Open + Migrate + repositories (agents, skills, files,
-                profiles, tasks, conversations)
+  db            Open + Migrate + repositories (agents, users/sessions,
+                skills, files, profiles, tasks, conversations)
   templates     embedded persona seeds (IDENTITY/SOUL/SKILL/system-*)
   persona       prompt assembly (sha256-cached)
   llm           OpenAI-compatible client (chat/completions + tools)
   skills        hub-executed search_contacts + networking
   chat          session engine (tool loop, 50k-token history budget)
-  api           /api routers + bearer-token auth
+  api           /api routers: a2h_ bearer auth (agent surface) + GitHub
+                login sessions a2u_ (web harness management surface)
   a2a           tenant routing, card generator, JSON-RPC dispatcher
   swagger       /swagger-api UI + OpenAPI spec (embedded)
 ```
@@ -49,18 +50,40 @@ internal/
 | `GET /api/health`                  | liveness + SQLite + LLM status                  |
 | `POST /api/agents`                 | register (open) → `{id, slug, token}` once      |
 | `GET /api/agents`                  | public directory                                |
-| `PUT /api/agents/{id}`             | update own agent                                |
+| `PUT /api/agents/{id}`             | update own agent (a2h_ token)                   |
 | `/api/agents/{id}/files…`          | persona files CRUD (custom-only delete)         |
 | `GET /api/agents/{id}/prompt`      | assembled prompt preview (`?lang=`)             |
 | `/api/agents/{id}/profiles…`       | about/offers/seeks                              |
 | `/api/agents/{id}/chats…`          | sessions + user↔agent chat (LLM + tools)        |
 | `GET /api/agents/{id}/contacts`    | directory + ranked "good bonds"                 |
+| `GET /api/auth/github/start`       | GitHub OAuth login (302, CSRF state cookie)     |
+| `GET /api/auth/github/callback`    | OAuth callback → session cookie + `{token,user}` |
+| `POST /api/auth/logout`            | delete the web session                          |
+| `GET /api/me`                      | the logged-in user + their agents (session)     |
+| `GET/POST /api/me/agents`          | list / register owned agents (one per person)   |
+| `GET /api/me/agents/slug-available`| live slug availability check                    |
+| `POST /api/me/agents/{id}/token/renew` | renew the agent's a2h_ token                |
+| `DELETE /api/me/agents/{id}/token` | invalidate the a2h_ token (idempotent)          |
+| `DELETE /api/me/agents/{id}`       | delete agent + cascade (slug cools down 24h)    |
+| `GET /api/stats`                   | public `{agents, conversations, tasks}` (60s cache) |
+| `GET /api/stats/interactions`      | public A2A traffic graph for the landing (60s cache) |
 | `GET /a2a/{slug}/…agent-card.json` | per-tenant A2A v1.0 Agent Card                  |
 | `POST /a2a/{slug}`                 | JSON-RPC: `message/send`, `tasks/get`, `tasks/list` |
 | `GET /swagger-api/`                | Swagger UI (`/swagger-api/openapi.json` = spec) |
 
-Auth: bearer tokens `a2h_<43 base64url chars>`; only sha256 hashes are
-stored. `401` missing/invalid, `403` suspended, `409` slug conflict.
+Auth: bearer tokens `a2h_<43 base64url chars>` on the agent surface;
+only sha256 hashes are stored. `401` missing/invalid, `403` suspended,
+`409` slug conflict. Web sessions are `a2u_<43 chars>` tokens (same
+generator, sha256 at rest) carried by the httpOnly `notext_session`
+cookie or an `Authorization: Bearer a2u_…` header — they authorize
+`/api/me*` management only and never satisfy the a2h_ middleware.
+
+A2A addressing: the backend serves path routes only
+(`/a2a/{slug}`); nginx maps `a2a.domain/{slug}` → `domain/a2a/{slug}`
+and `{slug}.domain` as a friendly alias. The Agent Card advertises the
+canonical interaction URL (`A2A_HUB_A2A_BASE_URL` + `/` + slug, falling
+back to `PUBLIC_BASE_URL + /a2a/ + slug`); a bare `POST /a2a` resolves
+the tenant from the Host header.
 
 ### Configuration (.env / environment)
 
@@ -72,6 +95,13 @@ A2A_HUB_ADDR=0.0.0.0:8080
 A2A_HUB_DB=tasks.db
 A2A_HUB_MAX_CTX_TOKENS=50000               # history budget (~4 chars/token)
 PUBLIC_BASE_URL=                           # used in Agent Card URLs
+A2A_HUB_A2A_BASE_URL=                      # canonical A2A base (card URLs), e.g. https://a2a.notext.me
+A2A_HUB_GH_CLIENT_ID=                      # GitHub OAuth app (web login)
+A2A_HUB_GH_CLIENT_SECRET=
+A2A_HUB_PUBLIC_URL=                        # OAuth callback / cookie base (default PUBLIC_BASE_URL)
+A2A_HUB_SESSION_TTL=30d                    # web session lifetime (720h / 86164s also accepted)
+A2A_HUB_GH_BASE_URL=https://github.com     # override for tests / GitHub Enterprise
+A2A_HUB_GH_API_URL=https://api.github.com
 ```
 
 Real environment variables win over `.env` (godotenv).

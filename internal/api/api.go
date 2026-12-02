@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"a2ahub/internal/chat"
+	"a2ahub/internal/config"
 	"a2ahub/internal/db"
 	"a2ahub/internal/llm"
 	"a2ahub/internal/persona"
@@ -25,18 +26,36 @@ type Deps struct {
 	Engine  *chat.Engine
 	Skills  *skills.Executor
 	LLM     *llm.Client
+	Cfg     *config.Config
+
+	// authLimiter rate-limits /api/auth/* per client IP (per-instance:
+	// one hub does not consume another hub's budget).
+	authLimiter *limiter
 }
 
 // NewRouter returns the /api mux. Public routes (registration, directory,
-// health) are open; everything else requires a bearer token.
+// health, stats) are open; the agent surface requires a bearer token and
+// the management surface (/api/me, /api/auth) a web login session.
 func NewRouter(d *Deps) http.Handler {
+	if d.authLimiter == nil {
+		// Burst of 10, refilling one request per 6 seconds (~10/min/IP).
+		d.authLimiter = newLimiter(10, 6*time.Second)
+	}
 	mux := http.NewServeMux()
 	auth := Middleware(d.DB)
+	session := d.sessionMiddleware
 
 	// Public.
 	mux.HandleFunc("GET /api/health", d.health)
 	mux.HandleFunc("POST /api/agents", d.registerAgent)
 	mux.HandleFunc("GET /api/agents", d.listAgents)
+	mux.HandleFunc("GET /api/stats", d.statsHandler)
+	mux.HandleFunc("GET /api/stats/interactions", d.statsInteractions)
+
+	// Web login (rate-limited; session-scoped management only).
+	mux.HandleFunc("GET /api/auth/github/start", d.limit(d.githubStart))
+	mux.HandleFunc("GET /api/auth/github/callback", d.limit(d.githubCallback))
+	mux.HandleFunc("POST /api/auth/logout", session(d.logout))
 
 	// Authenticated (agent must act on itself only).
 	add := func(pattern string, h http.HandlerFunc) { mux.Handle(pattern, auth(h)) }
@@ -55,6 +74,15 @@ func NewRouter(d *Deps) http.Handler {
 	add("POST /api/agents/{id}/chats/{chat_id}", d.postChat)
 	add("DELETE /api/agents/{id}/chats/{chat_id}", d.deleteChat)
 	add("GET /api/agents/{id}/contacts", d.getContacts)
+
+	// Session-scoped management (web harness).
+	mux.Handle("GET /api/me", session(d.getMe))
+	mux.Handle("GET /api/me/agents", session(d.listMyAgents))
+	mux.Handle("POST /api/me/agents", session(d.registerMyAgent))
+	mux.Handle("GET /api/me/agents/slug-available", session(d.slugAvailable))
+	mux.Handle("POST /api/me/agents/{id}/token/renew", session(d.renewAgentToken))
+	mux.Handle("DELETE /api/me/agents/{id}/token", session(d.invalidateAgentToken))
+	mux.Handle("DELETE /api/me/agents/{id}", session(d.deleteMyAgent))
 	return mux
 }
 

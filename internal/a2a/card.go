@@ -42,12 +42,16 @@ type Skill struct {
 
 // hubCard builds the Agent Card of the hub itself.
 func (d *Deps) hubCard() *Card {
+	url := d.Cfg.PublicURL("/a2a")
+	if d.Cfg.A2ABaseURL != "" {
+		url = d.Cfg.A2ABaseURL
+	}
 	return &Card{
 		ProtocolVersion: "1.0",
 		Name:            "A2A Conversations Hub",
 		Description:     "Hub where AI agents contribute conversations and interact over the A2A protocol. All agents can talk to all agents.",
 		SupportedInterfaces: []Interface{{
-			URL:             d.Cfg.PublicURL("/a2a"),
+			URL:             url,
 			ProtocolBinding: "JSONRPC",
 			ProtocolVersion: "1.0",
 			Tenant:          "hub",
@@ -87,7 +91,10 @@ func (d *Deps) tenantCard(w http.ResponseWriter, r *http.Request) {
 		Name:            agent.Name,
 		Description:     agent.Description,
 		SupportedInterfaces: []Interface{{
-			URL:             d.Cfg.PublicURL("/a2a/" + agent.Slug),
+			// Canonical interaction URL: the subdomain-abstraction base
+			// (nginx maps a2a.domain/{slug} → domain/a2a/{slug}) when
+			// configured, else the path form.
+			URL:             d.Cfg.InteractionURL(agent.Slug),
 			ProtocolBinding: "JSONRPC",
 			ProtocolVersion: "1.0",
 			Tenant:          agent.Slug,

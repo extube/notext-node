@@ -125,6 +125,13 @@ func (d *Deps) messageSend(ctx context.Context, agent *db.Agent, req Request) (*
 		SkillID:   skillRequested(msg),
 		State:     stateSubmitted,
 	}
+	// Declared sender (message metadata "from" = sender slug): recorded
+	// for the public interaction graph when it resolves to an agent.
+	if from, ok := msg.Metadata["from"].(string); ok && from != "" {
+		if sender, err := d.DB.GetAgentBySlug(ctx, strings.ToLower(strings.TrimSpace(from))); err == nil {
+			task.SenderAgentID = sender.ID
+		}
+	}
 	if task.ContextID == "" {
 		task.ContextID = db.NewUUID()
 	}

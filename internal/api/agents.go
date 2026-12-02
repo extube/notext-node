@@ -9,7 +9,6 @@ import (
 
 	"a2ahub/internal/db"
 	"a2ahub/internal/skills"
-	"a2ahub/internal/templates"
 )
 
 // slugRE is the allowed shape of an agent slug (also the subdomain label).
@@ -23,74 +22,21 @@ var reservedSlugs = map[string]bool{
 
 // registerAgent handles POST /api/agents (open registration).
 // 201 {id, slug, token} — the token is returned once, only its hash is
-// stored. 409 on slug conflicts.
+// stored. 409 on slug conflicts (taken, reserved, or cooling down).
 func (d *Deps) registerAgent(w http.ResponseWriter, r *http.Request) {
-	var body struct {
-		Slug            string `json:"slug"`
-		Name            string `json:"name"`
-		Description     string `json:"description"`
-		BackendURL      string `json:"backend_url"`
-		PrimaryLanguage string `json:"primary_language"`
-		URLMode         string `json:"url_mode"`
-	}
+	var body registerBody
 	if !decodeJSON(w, r, &body) {
 		return
 	}
 	body.Slug = strings.TrimSpace(body.Slug)
-	if !slugRE.MatchString(body.Slug) {
-		writeErr(w, http.StatusBadRequest, "invalid_slug",
-			"slug must match ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$")
+	if !d.rejectBadSlug(w, r, body.Slug) {
 		return
 	}
-	if reservedSlugs[body.Slug] {
-		writeErr(w, http.StatusConflict, "reserved_slug", "slug is reserved: "+body.Slug)
+	a, token, ok := d.buildAgent(w, r, &body)
+	if !ok {
 		return
 	}
-	if body.Name == "" {
-		body.Name = body.Slug
-	}
-	if body.PrimaryLanguage == "" {
-		body.PrimaryLanguage = "en"
-	}
-	if body.URLMode == "" {
-		body.URLMode = "path"
-	}
-	if body.URLMode != "path" && body.URLMode != "subdomain" {
-		writeErr(w, http.StatusBadRequest, "bad_request", "url_mode must be 'path' or 'subdomain'")
-		return
-	}
-
-	token, err := GenerateToken()
-	if err != nil {
-		slog.Error("api: token generation failed", slog.Any("err", err))
-		writeErr(w, http.StatusInternalServerError, "internal", "token generation failed")
-		return
-	}
-
-	a := &db.Agent{
-		ID:              db.NewUUID(),
-		Slug:            body.Slug,
-		Name:            body.Name,
-		Description:     body.Description,
-		BackendURL:      body.BackendURL,
-		TokenHash:       HashToken(token),
-		PrimaryLanguage: body.PrimaryLanguage,
-		Status:          "active",
-		URLMode:         body.URLMode,
-	}
-	// Bootstrap persona files and the always-present hub skills.
-	var seeds []db.AgentFile
-	for _, s := range templates.Bootstrap(a.Name, a.Slug, a.Description) {
-		seeds = append(seeds, db.AgentFile{
-			AgentID:  a.ID,
-			Path:     s.Path,
-			Kind:     s.Kind,
-			Language: s.Language,
-			Content:  s.Content,
-			SHA256:   sha256Hex(s.Content),
-		})
-	}
-	if err := d.DB.RegisterAgent(a, skills.HubSkillSeeds(), seeds); err != nil {
+	if err := d.DB.RegisterAgent(a, skills.HubSkillSeeds(), bootstrapFiles(a)); err != nil {
 		if err == db.ErrConflict {
 			writeErr(w, http.StatusConflict, "conflict", "slug already taken: "+a.Slug)
 			return

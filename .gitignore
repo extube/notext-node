@@ -1,5 +1,6 @@
 # Template project — runtime state and secrets stay out of git.
 .env
+data/
 tasks.db
 tasks.db-shm
 tasks.db-wal

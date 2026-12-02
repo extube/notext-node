@@ -1,0 +1,39 @@
+# a2ahub deployment: A2A hub server on port 8080 (/api, /a2a, /swagger-api).
+#
+# Start:  docker compose up -d --build
+# Logs:   docker compose logs -f
+# Stop:   docker compose down
+#
+# The SQLite database lives in ./data/ on the host (gitignored, persisted
+# across restarts). To keep an existing dev database, copy it in first:
+#   cp tasks.db data/
+# LLM/model settings are read from .env (see .env.example); the
+# environment block below takes precedence over the file.
+
+services:
+  a2ahub:
+    build: .
+    image: a2ahub:latest
+    container_name: a2ahub
+    restart: unless-stopped
+    ports:
+      - "8080:8080"
+    environment:
+      A2A_HUB_ADDR: 0.0.0.0:8080
+      A2A_HUB_DB: /app/data/tasks.db
+    # LLM endpoint/model/key, token budget, public base URL. The env block
+    # above always wins over this file (the app never overwrites real env
+    # vars).
+    env_file:
+      - path: .env
+        required: false
+    volumes:
+      - ./data:/app/data
+    healthcheck:
+      # GET /api/health is open (no bearer token) and checks the process,
+      # SQLite and LLM status.
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/api/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s

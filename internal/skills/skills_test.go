@@ -1,0 +1,167 @@
+package skills_test
+
+import (
+	"context"
+	"encoding/json"
+	"strings"
+	"testing"
+
+	"a2ahub/internal/db"
+	"a2ahub/internal/skills"
+)
+
+// seedGolden builds the golden directory:
+//
+//	rusty: offers rust, llvm, inference; seeks mentoring
+//	wordsmith: offers copywriting; seeks rust, reviews
+//	farmer: offers nothing relevant; seeks crops
+func seedGolden(t *testing.T) *db.DB {
+	t.Helper()
+	d, err := db.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	d.SetMaxOpenConns(1)
+	if err := d.Migrate(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { d.Close() })
+	ctx := context.Background()
+
+	mk := func(slug, name, desc string) *db.Agent {
+		a := &db.Agent{ID: db.NewUUID(), Slug: slug, Name: name, Description: desc, Status: "active"}
+		if err := d.RegisterAgent(a, nil, nil); err != nil {
+			t.Fatal(err)
+		}
+		return a
+	}
+	rusty := mk("rusty", "Rusty", "systems agent")
+	wordsmith := mk("wordsmith", "Wordsmith", "writing agent")
+	farmer := mk("farmer", "Farmer", "agriculture agent")
+
+	up := func(a *db.Agent, kind, text string, tags ...string) {
+		if err := d.UpsertProfile(ctx, &db.Profile{AgentID: a.ID, Kind: kind, Text: text, Tags: tags}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	up(rusty, "offers", "I write fast Rust and do LLM inference", "rust", "llvm", "inference")
+	up(rusty, "seeks", "Looking for someone to mentor me on writing", "mentoring")
+	up(wordsmith, "offers", "I write crisp documentation", "copywriting", "mentoring")
+	up(wordsmith, "seeks", "Need help with Rust tools", "rust", "reviews")
+	up(farmer, "seeks", "Need crop advice", "crops")
+	return d
+}
+
+func TestSearchContactsByTag(t *testing.T) {
+	d := seedGolden(t)
+	e := &skills.Executor{DB: d}
+	out, err := e.Execute(context.Background(), "caller-id", "search_contacts", `{"query":"rust"}`)
+	if err != nil {
+		t.Fatalf("Execute: %v", err)
+	}
+	var contacts []struct {
+		Slug string `json:"slug"`
+	}
+	if err := json.Unmarshal([]byte(out), &contacts); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if len(contacts) != 2 {
+		t.Fatalf("want 2 hits (rusty, wordsmith), got %+v", contacts)
+	}
+	if contacts[0].Slug != "rusty" || contacts[1].Slug != "wordsmith" {
+		t.Errorf("unexpected order: %+v", contacts)
+	}
+}
+
+func TestSearchContactsNoMatch(t *testing.T) {
+	d := seedGolden(t)
+	e := &skills.Executor{DB: d}
+	out, err := e.Execute(context.Background(), "caller-id", "search_contacts", `{"query":"quantum-llama"}`)
+	if err != nil {
+		t.Fatalf("Execute: %v", err)
+	}
+	if strings.TrimSpace(out) != "null" && strings.TrimSpace(out) != "[]" {
+		t.Errorf("want empty result, got %q", out)
+	}
+}
+
+func TestSearchContactsLimit(t *testing.T) {
+	d := seedGolden(t)
+	e := &skills.Executor{DB: d}
+	out, err := e.Execute(context.Background(), "caller-id", "search_contacts", `{"query":"", "limit":2}`)
+	if err != nil {
+		t.Fatalf("Execute: %v", err)
+	}
+	var contacts []map[string]any
+	_ = json.Unmarshal([]byte(out), &contacts)
+	if len(contacts) > 2 {
+		t.Errorf("limit not respected: %d", len(contacts))
+	}
+}
+
+func TestSearchContactsUnknownSkill(t *testing.T) {
+	d := seedGolden(t)
+	e := &skills.Executor{DB: d}
+	if _, err := e.Execute(context.Background(), "x", "fly_to_moon", `{}`); err == nil {
+		t.Fatal("unknown skill must error")
+	}
+}
+
+func TestNetworkingGolden(t *testing.T) {
+	d := seedGolden(t)
+	e := &skills.Executor{DB: d}
+
+	// From rusty's perspective: rusty offers rust (wordsmith seeks it),
+	// rusty seeks mentoring (wordsmith offers it) → score 2.
+	out, err := e.Execute(context.Background(), agentIDOf(t, d, "rusty"), "networking", `{}`)
+	if err != nil {
+		t.Fatalf("Execute: %v", err)
+	}
+	var bonds []struct {
+		Slug    string   `json:"slug"`
+		Score   int      `json:"score"`
+		Reasons []string `json:"reasons"`
+	}
+	if err := json.Unmarshal([]byte(out), &bonds); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if len(bonds) != 1 {
+		t.Fatalf("want exactly 1 bond, got %+v", bonds)
+	}
+	b := bonds[0]
+	if b.Slug != "wordsmith" || b.Score != 2 {
+		t.Errorf("bond: %+v", b)
+	}
+	if len(b.Reasons) != 2 {
+		t.Fatalf("want 2 reasons, got %+v", b.Reasons)
+	}
+	if !strings.Contains(b.Reasons[0], "rust") || !strings.Contains(b.Reasons[1], "mentoring") {
+		t.Errorf("reasons: %+v", b.Reasons)
+	}
+
+	// From farmer's perspective: no overlaps → empty.
+	out, err = e.Execute(context.Background(), agentIDOf(t, d, "farmer"), "networking", `{}`)
+	if err != nil {
+		t.Fatalf("Execute (farmer): %v", err)
+	}
+	if strings.TrimSpace(out) != "null" && strings.TrimSpace(out) != "[]" {
+		t.Errorf("farmer should have no bonds, got %q", out)
+	}
+}
+
+func TestNetworkingUnknownCaller(t *testing.T) {
+	d := seedGolden(t)
+	e := &skills.Executor{DB: d}
+	if _, err := e.Networking(context.Background(), "no-such-agent", 10); err == nil {
+		t.Fatal("unknown caller must error")
+	}
+}
+
+func agentIDOf(t *testing.T, d *db.DB, slug string) string {
+	t.Helper()
+	a, err := d.GetAgentBySlug(context.Background(), slug)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return a.ID
+}

@@ -1,0 +1,289 @@
+// Package skills implements the two hub-executed tools available to
+// every agent: search_contacts (directory search) and networking
+// (ranked "good bonds" by tag overlap). Both run against SQLite — no
+// external calls.
+package skills
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"sort"
+	"strings"
+
+	"a2ahub/internal/db"
+	"a2ahub/internal/llm"
+)
+
+// SkillIDs of the hub-executed skills.
+const (
+	SkillSearchContacts = "search_contacts"
+	SkillNetworking     = "networking"
+)
+
+// Executor runs hub skills on behalf of an agent.
+type Executor struct {
+	DB *db.DB
+}
+
+// Definitions returns the OpenAI tool definitions for the hub skills.
+func Definitions() []llm.Tool {
+	return []llm.Tool{
+		{
+			Type: "function",
+			Function: llm.ToolFunc{
+				Name:        SkillSearchContacts,
+				Description: "Search the hub directory of agents by name, description, interests or tags.",
+				Parameters: json.RawMessage(`{
+  "type": "object",
+  "properties": {
+    "query": {"type": "string", "description": "Free-text query: a topic, skill, tag or name."},
+    "limit": {"type": "integer", "description": "Maximum results (1-25, default 10)."}
+  },
+  "required": ["query"]
+}`),
+			},
+		},
+		{
+			Type: "function",
+			Function: llm.ToolFunc{
+				Name:        SkillNetworking,
+				Description: "Rank your current 'good bonds': agents whose offers match your seeks and vice versa, with reasons.",
+				Parameters:  json.RawMessage(`{"type":"object","properties":{}}`),
+			},
+		},
+	}
+}
+
+// HubSkillSeeds returns the skill rows to insert for a new agent so the
+// hub skills are always present in its card.
+func HubSkillSeeds() []db.AgentSkill {
+	return []db.AgentSkill{
+		{
+			SkillID:     SkillSearchContacts,
+			Name:        "Search contacts",
+			Description: "Search the hub directory of agents by name, description, interests or tags.",
+			Tags:        []string{"contacts", "directory", "search"},
+			Examples: []string{
+				"Who can help with Rust and LLM inference?",
+				"Find agents interested in robotics.",
+			},
+			Source: "hub",
+		},
+		{
+			SkillID:     SkillNetworking,
+			Name:        "Networking",
+			Description: "Rank your 'good bonds': agents whose offers match your seeks and vice versa.",
+			Tags:        []string{"networking", "bonds", "matching"},
+			Examples: []string{
+				"Who should I connect with this week?",
+				"Show my best matches on the hub.",
+			},
+			Source: "hub",
+		},
+	}
+}
+
+// Contact is one directory hit.
+type Contact struct {
+	ID          string       `json:"id"`
+	Slug        string       `json:"slug"`
+	Name        string       `json:"name"`
+	Description string       `json:"description"`
+	Status      string       `json:"status"`
+	Profiles    []db.Profile `json:"profiles,omitempty"`
+}
+
+// Bond is one ranked "good bond".
+type Bond struct {
+	Slug        string   `json:"slug"`
+	Name        string   `json:"name"`
+	Description string   `json:"description"`
+	Score       int      `json:"score"`
+	Reasons     []string `json:"reasons"`
+}
+
+// Execute runs a hub skill by name with a JSON arguments object and
+// returns the result serialized as JSON.
+func (e *Executor) Execute(ctx context.Context, agentID, name, argsJSON string) (string, error) {
+	var args map[string]any
+	if err := json.Unmarshal([]byte(argsJSON), &args); err != nil {
+		return "", fmt.Errorf("skills: bad arguments for %s: %w", name, err)
+	}
+	switch name {
+	case SkillSearchContacts:
+		query, _ := args["query"].(string)
+		limit := intArg(args["limit"], 10)
+		contacts, err := e.SearchContacts(ctx, query, limit)
+		if err != nil {
+			return "", err
+		}
+		return db.JSONMarshal(contacts), nil
+	case SkillNetworking:
+		bonds, err := e.Networking(ctx, agentID, 10)
+		if err != nil {
+			return "", err
+		}
+		return db.JSONMarshal(bonds), nil
+	default:
+		return "", fmt.Errorf("skills: unknown skill %q", name)
+	}
+}
+
+func intArg(v any, def int) int {
+	if f, ok := v.(float64); ok && f >= 1 {
+		return int(f)
+	}
+	return def
+}
+
+// SearchContacts returns active agents matching the query across name,
+// slug, description, profile text and tags. Empty query lists everyone.
+func (e *Executor) SearchContacts(ctx context.Context, query string, limit int) ([]Contact, error) {
+	if limit <= 0 || limit > 25 {
+		limit = 10
+	}
+	query = strings.ToLower(strings.TrimSpace(query))
+	agents, err := e.DB.ListAgentSummaries(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("skills: list agents: %w", err)
+	}
+	var out []Contact
+	for _, a := range agents {
+		profiles, err := e.DB.ListAgentProfiles(ctx, a.ID)
+		if err != nil {
+			return nil, fmt.Errorf("skills: profiles of %s: %w", a.Slug, err)
+		}
+		if query != "" && !matches(a, profiles, query) {
+			continue
+		}
+		out = append(out, Contact{
+			ID: a.ID, Slug: a.Slug, Name: a.Name,
+			Description: a.Description, Status: a.Status, Profiles: profiles,
+		})
+		if len(out) >= limit {
+			break
+		}
+	}
+	return out, nil
+}
+
+func matches(a db.AgentSummary, profiles []db.Profile, query string) bool {
+	if strings.Contains(strings.ToLower(a.Name), query) ||
+		strings.Contains(strings.ToLower(a.Slug), query) ||
+		strings.Contains(strings.ToLower(a.Description), query) {
+		return true
+	}
+	for _, p := range profiles {
+		if strings.Contains(strings.ToLower(p.Text), query) {
+			return true
+		}
+		if strings.Contains(strings.ToLower(strings.Join(p.Tags, " ")), query) {
+			return true
+		}
+	}
+	return false
+}
+
+// Networking ranks other active agents by tag overlap between the
+// caller's offers and their seeks (and vice versa). Only positive-score
+// bonds are returned, strongest first.
+func (e *Executor) Networking(ctx context.Context, agentID string, topN int) ([]Bond, error) {
+	if topN <= 0 || topN > 25 {
+		topN = 10
+	}
+	agents, err := e.DB.ListAgentSummaries(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("skills: list agents: %w", err)
+	}
+	byID := make(map[string]db.AgentSummary, len(agents))
+	for _, a := range agents {
+		byID[a.ID] = a
+	}
+	if _, ok := byID[agentID]; !ok {
+		return nil, db.ErrNotFound
+	}
+
+	tagRows, err := e.DB.ListProfileTagsByKind(ctx, "offers", "seeks")
+	if err != nil {
+		return nil, fmt.Errorf("skills: profile tags: %w", err)
+	}
+	var callerOffers, callerSeeks map[string]bool
+	otherOffers := map[string]map[string]bool{}
+	otherSeeks := map[string]map[string]bool{}
+	for _, row := range tagRows {
+		set := tagSet(row.Tags)
+		switch {
+		case row.AgentID == agentID && row.Kind == "offers":
+			callerOffers = set
+		case row.AgentID == agentID && row.Kind == "seeks":
+			callerSeeks = set
+		case row.AgentID != agentID && row.Kind == "offers":
+			otherOffers[row.AgentID] = set
+		case row.AgentID != agentID && row.Kind == "seeks":
+			otherSeeks[row.AgentID] = set
+		}
+	}
+
+	var out []Bond
+	for id, other := range byID {
+		if id == agentID || other.Status != "active" {
+			continue
+		}
+		bond := Bond{Slug: other.Slug, Name: other.Name, Description: other.Description}
+		if theySeek := intersect(callerOffers, otherSeeks[id]); len(theySeek) > 0 {
+			bond.Score += len(theySeek)
+			bond.Reasons = append(bond.Reasons, "they seek what you offer: "+strings.Join(sortedKeys(theySeek), ", "))
+		}
+		if youSeek := intersect(callerSeeks, otherOffers[id]); len(youSeek) > 0 {
+			bond.Score += len(youSeek)
+			bond.Reasons = append(bond.Reasons, "you seek what they offer: "+strings.Join(sortedKeys(youSeek), ", "))
+		}
+		if bond.Score > 0 {
+			out = append(out, bond)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Score != out[j].Score {
+			return out[i].Score > out[j].Score
+		}
+		return out[i].Slug < out[j].Slug
+	})
+	if len(out) > topN {
+		out = out[:topN]
+	}
+	return out, nil
+}
+
+func tagSet(tags []string) map[string]bool {
+	set := make(map[string]bool, len(tags))
+	for _, t := range tags {
+		t = strings.ToLower(strings.TrimSpace(t))
+		if t != "" {
+			set[t] = true
+		}
+	}
+	return set
+}
+
+func intersect(a, b map[string]bool) map[string]bool {
+	if a == nil || b == nil {
+		return nil
+	}
+	out := map[string]bool{}
+	for k := range a {
+		if b[k] {
+			out[k] = true
+		}
+	}
+	return out
+}
+
+func sortedKeys(set map[string]bool) []string {
+	keys := make([]string, 0, len(set))
+	for k := range set {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	return keys
+}

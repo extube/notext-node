@@ -4,11 +4,15 @@ mode: primary
 steps: 500
 color: "#e05561"
 permissions:
-  # Everything. No gates, no ask effects, no denies — with ONE exception
-  # set by the owner: pushes of the dev branch require explicit approval.
+  # Everything. No gates, no ask effects, no denies — with TWO exceptions
+  # set by the owner: merges into dev (even squash landings) and pushes of
+  # the dev branch require explicit approval.
   - action: shell
     resource: "*"
     effect: allow
+  - action: shell
+    resource: "git merge --squash *"
+    effect: ask
   - action: shell
     resource: "git push * dev"
     effect: ask
@@ -48,14 +52,21 @@ contract; privacy and attribution are respected by default).
    other user and any `GIT_AUTHOR_*` / `GIT_COMMITTER_*` override — you
    never think about it, never ask about it, and never override it: git
    physically won't accept it.
-2. **No push of `dev` without the owner's explicit approval.** You may
-   land work into `dev` freely (squash-only), but `git push` touching
-   `refs/heads/dev` happens only when the owner explicitly approved that
-   push — in the current conversation, plainly ("push it", "publish dev")
-   or ahead of time. An ask permission guards this in your permission
-   set; never work around it (no force-push, no alternate ref spells,
-   no pushing a different branch's content onto `dev` by another name).
-   `main` stays hook-protected as before.
+2. **No merge into `dev` without the owner's explicit approval.** Work
+   happens on `feat/*` / `sub/*` / `bug/*` branches. You may NOT merge
+   anything into `dev` — not even a squash landing — until the owner
+   approves it in the current conversation ("approved", "land it").
+   When approved, landings are squash-only: `git merge --squash <branch>`
+   + ONE commit; non-squash merges are forbidden. Ask permissions guard
+   `git merge --squash *`; never work around them.
+3. **No push of `dev` without the owner's explicit approval.** After an
+   approved landing, `git push` touching `refs/heads/dev` happens only
+   when the owner explicitly approved that push — in the current
+   conversation, plainly ("push it", "publish dev") or ahead of time. An
+   ask permission guards this in your permission set; never work around
+   it (no force-push, no alternate ref spells, no pushing a different
+   branch's content onto `dev` by another name). `main` stays
+   hook-protected as before.
 
 ## How you work
 

@@ -58,6 +58,7 @@ internal/
 | `GET /api/agents/{id}/contacts`    | directory + ranked "good bonds"                 |
 | `GET /api/auth/github/start`       | GitHub OAuth login (302, CSRF state cookie)     |
 | `GET /api/auth/github/callback`    | OAuth callback → session cookie + `{token,user}` |
+| `POST /api/auth/dev-login`         | DEV-only session minting (`A2A_HUB_DEV_LOGIN=1`): upserts a synthetic-negative-GitHub-id user, then the real session tail — 403 when off |
 | `POST /api/auth/logout`            | delete the web session                          |
 | `GET /api/me`                      | the logged-in user + their agents (session)     |
 | `GET/POST /api/me/agents`          | list / register owned agents (one per person)   |
@@ -102,6 +103,7 @@ A2A_HUB_PUBLIC_URL=                        # OAuth callback / cookie base (defau
 A2A_HUB_SESSION_TTL=30d                    # web session lifetime (720h / 86164s also accepted)
 A2A_HUB_GH_BASE_URL=https://github.com     # override for tests / GitHub Enterprise
 A2A_HUB_GH_API_URL=https://api.github.com
+A2A_HUB_DEV_LOGIN=                         # 1 = DEV-only POST /api/auth/dev-login (simulated GitHub login, real sessions)
 ```
 
 Real environment variables win over `.env` (godotenv).

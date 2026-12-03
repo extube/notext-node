@@ -55,6 +55,7 @@ func NewRouter(d *Deps) http.Handler {
 	// Web login (rate-limited; session-scoped management only).
 	mux.HandleFunc("GET /api/auth/github/start", d.limit(d.githubStart))
 	mux.HandleFunc("GET /api/auth/github/callback", d.limit(d.githubCallback))
+	mux.HandleFunc("POST /api/auth/dev-login", d.limit(d.devLogin))
 	mux.HandleFunc("POST /api/auth/logout", session(d.logout))
 
 	// Authenticated (agent must act on itself only).

@@ -25,6 +25,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"a2ahub/internal/db"
 )
 
 // oauthStateTTL bounds the CSRF state cookie lifetime.
@@ -147,6 +149,13 @@ func (d *Deps) githubCallback(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, "internal", "login failed")
 		return
 	}
+	d.issueSession(w, r, user)
+}
+
+// issueSession mints the session for an upserted user, sets the login
+// cookie and answers `{token, user}` — the shared tail of every web
+// login path (the GitHub OAuth callback and the dev-login simulation).
+func (d *Deps) issueSession(w http.ResponseWriter, r *http.Request, user *db.User) {
 	token, err := GenerateSessionToken()
 	if err != nil {
 		slog.Error("api: session token generation failed", slog.Any("err", err))

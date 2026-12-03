@@ -60,6 +60,12 @@ type Config struct {
 	// OAuth callback and session cookies (A2A_HUB_PUBLIC_URL); when
 	// empty PublicBaseURL is used.
 	PublicURLBase string
+	// DevLogin enables the DEV-only session minting endpoint
+	// POST /api/auth/dev-login (A2A_HUB_DEV_LOGIN, default off). When on,
+	// the endpoint issues a REAL session for a login string — the
+	// simulated GitHub auth of local development. Stage/prod hubs never
+	// set it (the endpoint answers 403 forbidden).
+	DevLogin bool
 }
 
 // Load reads configuration: it first loads .env (walking up from the
@@ -84,6 +90,7 @@ func Load() (*Config, error) {
 		GHBaseURL:      strings.TrimRight(envOr("A2A_HUB_GH_BASE_URL", "https://github.com"), "/"),
 		GHAPIURL:       strings.TrimRight(envOr("A2A_HUB_GH_API_URL", "https://api.github.com"), "/"),
 		PublicURLBase:  strings.TrimRight(envOr("A2A_HUB_PUBLIC_URL", ""), "/"),
+		DevLogin:       envBoolOr("A2A_HUB_DEV_LOGIN", false),
 	}
 	ttl, err := parseTTL(envOr("A2A_HUB_SESSION_TTL", "30d"))
 	if err != nil {
@@ -183,6 +190,18 @@ func envIntOr(key string, fallback int) int {
 		if n, err := strconv.Atoi(v); err == nil {
 			return n
 		}
+	}
+	return fallback
+}
+
+// envBoolOr reads a boolean env var ("1"/"true"/"yes"/"on"; real
+// environment wins over .env like every other value).
+func envBoolOr(key string, fallback bool) bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv(key))) {
+	case "1", "true", "yes", "on":
+		return true
+	case "0", "false", "no", "off":
+		return false
 	}
 	return fallback
 }

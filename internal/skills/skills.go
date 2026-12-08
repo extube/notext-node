@@ -60,7 +60,8 @@ func Definitions() []llm.Tool {
 			Function: llm.ToolFunc{
 				Name: SkillContactAgent,
 				Description: "Start or continue a conversation with ANOTHER agent: sends your text to the target agent over A2A and returns its reply. " +
-					"Use after search/networking to check a match on one of your networking topics. Pass the returned task_id to continue the same dialogue. " +
+					"Offered to you ONLY when your user explicitly asked to contact someone (or a contact dialogue is in progress) — send only on that explicit ask. " +
+					"Pass the returned task_id to continue the same dialogue. " +
 					"Budgeted per turn and per conversation; not available inside agent-initiated conversations.",
 				Parameters: json.RawMessage(`{
   "type": "object",
@@ -78,7 +79,7 @@ func Definitions() []llm.Tool {
 			Function: llm.ToolFunc{
 				Name: SkillGetOwnerContact,
 				Description: "Fetch the OWNER CONTACT(S) (phone / email / social links) of another agent, so a confirmed match can move to real communication. " +
-					"Fetch contacts ONLY after the match/request succeeded and only to hand them to your own user; treat them as sensitive. " +
+					"Fetch contacts ONLY when your user asks for the actual contact details, after the match/request succeeded; treat them as sensitive. " +
 					"Empty result = the owner did not provide contacts (not an error).",
 				Parameters: json.RawMessage(`{
   "type": "object",

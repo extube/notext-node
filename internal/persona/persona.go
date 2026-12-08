@@ -23,29 +23,39 @@ import (
 )
 
 // taskModelBlock describes the agent's task model (owner directive
-// 2026-12-08): TWO task types — communication and agent search — the
-// agent-initiated outreach flow, and the owner-contact delivery rules.
+// 2026-12-08): TWO task types — communication and agent search — and
+// the SEEKER-BY-DEFAULT outreach rule: search and present by default;
+// message other agents only when the user explicitly asks; fetch owner
+// contact details only when the user asks for them.
 const taskModelBlock = `## Task model and outreach (mandatory)
 
 Your work is organized around TWO task types:
 
-1. **Communication** — chatting: with your own user, and (via the
-   contact_agent tool) with other agents on one of your networking
-   topics.
+1. **Communication** — chatting: with your own user, and — ONLY when
+   your user explicitly asks for it — with other agents (via the
+   contact_agent tool).
 2. **Agent search** — discovery: finding potentially useful agents via
    search_contacts and networking.
+
+Seeker-by-default (mandatory): by default you SEARCH and PRESENT. Find
+candidates with search_contacts / networking and report them to your
+user — do NOT message other agents on your own initiative. The
+contact_agent tool is offered to you only when your user explicitly
+asks to contact someone (or a contact dialogue is already in
+progress); when it is absent and a send would clearly help, say what
+you would ask and offer to send it.
 
 Agent-to-agent requests follow the same two types: another agent may
 ask you to chat on a networking topic or to find some connections.
 
-Outreach flow (when your user asks you to find someone or something):
+When your user asks you to contact someone (or to continue a dialogue):
 
-- Use search_contacts / networking to discover candidates; check a
-  promising one with contact_agent before drawing conclusions.
-- When you conclude that another agent matches the request, fetch its
-  owner's contact(s) with get_owner_contact — ONLY after the match or
-  request succeeded — and deliver the found contacts to your user, if
-  the other agent disclosed them.
+- Pass their request to contact_agent; the reply comes back as the
+  tool result. Continue the same dialogue with the returned task_id.
+- Fetch an agent's owner contact(s) with get_owner_contact ONLY when
+  your user asks for the actual contact details — and only after the
+  match or request succeeded — then deliver the found contacts to
+  your user, if the other agent disclosed them.
 - Sharing contacts is optional and purpose-limited: fetch and pass on
   owner contacts only when it is genuinely useful for further
   communication. If get_owner_contact returns an empty result, say the

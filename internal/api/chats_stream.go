@@ -77,6 +77,20 @@ func (d *Deps) postChatStream(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// §QUOTA (owner directive 2026-12-08): the per-user monthly LLM
+	// budget — checked BEFORE the user message is persisted (the same
+	// no-duplicate-turn rule as the sync endpoint). A 429 here is a
+	// plain JSON START failure → the client's fallback (quota-blocked
+	// too) → the honest inline error, no generation at all.
+	quota := chat.Quota{DB: d.DB, MonthlyNano: d.Cfg.QuotaMonthlyNano,
+		PriceInputNano: d.Cfg.PriceInputNano, PriceOutputNano: d.Cfg.PriceOutputNano}
+	blocked, usageSink := quota.Gate(r.Context(), agent.OwnerUserID)
+	if blocked {
+		writeErr(w, http.StatusTooManyRequests, "quota_exceeded",
+			"monthly token quota exceeded — resets on the 1st")
+		return
+	}
+
 	// The user's message is persisted BEFORE the first delta (same as
 	// the sync endpoint) so a disconnect never loses it.
 	if _, err := d.DB.AppendConversationMessage(r.Context(), conv.ID, "user", body.Message, ""); err != nil {
@@ -154,6 +168,7 @@ func (d *Deps) postChatStream(w http.ResponseWriter, r *http.Request) {
 			Persist:    toolPersist,
 			Guardrails: true,
 			Lang:       agent.PrimaryLanguage,
+			Usage:      usageSink,
 		}, chat.StreamHandler{
 			Delta: func(text string) { send("delta", map[string]string{"text": text}) },
 			Phase: func(tool string) { send("phase", map[string]string{"tool": tool}) },

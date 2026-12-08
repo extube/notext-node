@@ -53,6 +53,11 @@ type Options struct {
 	// Lang selects the guardrail stub language (the agent's primary
 	// language; uncovered languages fall back to English).
 	Lang string
+	// Usage receives every LLM round's token usage (the per-user quota
+	// meter, owner directive 2026-12-08). Real numbers when the upstream
+	// reported `usage`, an estimate otherwise (the script-aware
+	// estimator of budget.go). nil = not metered.
+	Usage func(promptTokens, completionTokens int64)
 }
 
 // Run generates one reply (no topic guardrails). It returns the final
@@ -92,6 +97,7 @@ func (e *Engine) runLLM(ctx context.Context, o Options) (string, error) {
 		if err != nil {
 			return "", fmt.Errorf("chat: llm: %w", err)
 		}
+		e.reportUsage(o.Usage, msgs, reply.Content, reply.Usage)
 		if len(reply.ToolCalls) == 0 || req.Tools == nil {
 			// §CONTINUATION-REPAIR (owner bug report 2026-12-08): the
 			// model sometimes announces an action and stops mid-plan
@@ -236,6 +242,7 @@ func (e *Engine) runLLMStream(ctx context.Context, o Options, h StreamHandler) (
 		if err != nil {
 			return "", fmt.Errorf("chat: llm: %w", err)
 		}
+		e.reportUsage(o.Usage, msgs, reply.Content, reply.Usage)
 		if len(reply.ToolCalls) == 0 || req.Tools == nil {
 			// §CONTINUATION-REPAIR: the same one-shot repair as the sync
 			// runLLM — the repair round's deltas stream live (the user
@@ -345,6 +352,27 @@ const repairPrompt = "Your previous message announced an action but ended withou
 // either way.
 func announcesAction(content string) bool {
 	return strings.HasSuffix(strings.TrimSpace(content), ":")
+}
+
+// reportUsage delivers one round's token usage to the quota meter: the
+// REAL numbers when the upstream reported `usage` (non-streaming
+// calls), the script-aware ESTIMATE otherwise (streaming calls — some
+// upstreams reject stream_options, so it is not requested by default).
+// The request size is estimated from the sent messages (content + the
+// per-message overhead, the same math as the history budget).
+func (e *Engine) reportUsage(sink func(promptTokens, completionTokens int64), sent []llm.Message, replyContent string, real *llm.ChatUsageResult) {
+	if sink == nil {
+		return
+	}
+	if real != nil && (real.PromptTokens > 0 || real.CompletionTokens > 0) {
+		sink(real.PromptTokens, real.CompletionTokens)
+		return
+	}
+	prompt := int64(0)
+	for i := range sent {
+		prompt += int64(messageTokens(sent[i]))
+	}
+	sink(prompt, int64(TokenEstimate(replyContent)))
 }
 
 // TrimContent truncates content to a maximum display length.

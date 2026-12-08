@@ -36,6 +36,17 @@ type Config struct {
 	// uncapped). When > 0 the engine sends max_tokens on every
 	// chat/completions call — bounded generation time.
 	LLMMaxTokens int
+	// QuotaMonthlyNano is a free user's monthly LLM budget in NANO-rubles
+	// (A2A_HUB_QUOTA_MONTHLY_NANO; 0 = no quota). The meter charges
+	// prompt/completion tokens at the configured prices; a user whose
+	// month-to-date cost is at/over the budget gets quota_exceeded until
+	// the month rolls over. 100 ₽ = 100_000_000_000.
+	QuotaMonthlyNano int64
+	// PriceInputNano / PriceOutputNano are the LLM prices per token in
+	// nano-rubles (A2A_HUB_PRICE_INPUT_NANO / _OUTPUT_NANO; 8.4 ₽ per 1M
+	// tokens = 8_400 nano-₽/token). Change provider = change these two.
+	PriceInputNano  int64
+	PriceOutputNano int64
 	// PublicBaseURL is the externally reachable base URL of the service,
 	// used in Agent Card URLs (PUBLIC_BASE_URL). When empty,
 	// "http://<host:addr-host>:<port>" is derived from Addr.
@@ -85,22 +96,25 @@ func Load() (*Config, error) {
 	}
 
 	cfg := &Config{
-		Addr:           envOr("A2A_HUB_ADDR", "0.0.0.0:8080"),
-		DBPath:         envOr("A2A_HUB_DB", "tasks.db"),
-		LLMURL:         strings.TrimRight(envOr("A2A_HUB_LLM_URL", "http://localhost:8000/v1"), "/"),
-		LLMModel:       envOr("A2A_HUB_LLM_MODEL", "qwen-agent"),
-		LLMAPIKey:      envOr("A2A_HUB_LLM_API_KEY", ""),
-		MaxCtxTokens:   envIntOr("A2A_HUB_MAX_CTX_TOKENS", 50000),
-		LLMMaxTokens:   envIntOr("A2A_HUB_LLM_MAX_TOKENS", 0),
-		PublicBaseURL:  strings.TrimRight(envOr("PUBLIC_BASE_URL", ""), "/"),
-		A2ABaseURL:     strings.TrimRight(envOr("A2A_HUB_A2A_BASE_URL", ""), "/"),
-		GHClientID:     envOr("A2A_HUB_GH_CLIENT_ID", ""),
-		GHClientSecret: envOr("A2A_HUB_GH_CLIENT_SECRET", ""),
-		GHBaseURL:      strings.TrimRight(envOr("A2A_HUB_GH_BASE_URL", "https://github.com"), "/"),
-		GHAPIURL:       strings.TrimRight(envOr("A2A_HUB_GH_API_URL", "https://api.github.com"), "/"),
-		PublicURLBase:  strings.TrimRight(envOr("A2A_HUB_PUBLIC_URL", ""), "/"),
-		DevLogin:       envBoolOr("A2A_HUB_DEV_LOGIN", false),
-		HarnessURL:     strings.TrimRight(envOr("A2A_HUB_HARNESS_URL", "https://notext.me"), "/"),
+		Addr:             envOr("A2A_HUB_ADDR", "0.0.0.0:8080"),
+		DBPath:           envOr("A2A_HUB_DB", "tasks.db"),
+		LLMURL:           strings.TrimRight(envOr("A2A_HUB_LLM_URL", "http://localhost:8000/v1"), "/"),
+		LLMModel:         envOr("A2A_HUB_LLM_MODEL", "qwen-agent"),
+		LLMAPIKey:        envOr("A2A_HUB_LLM_API_KEY", ""),
+		MaxCtxTokens:     envIntOr("A2A_HUB_MAX_CTX_TOKENS", 50000),
+		LLMMaxTokens:     envIntOr("A2A_HUB_LLM_MAX_TOKENS", 0),
+		QuotaMonthlyNano: envInt64Or("A2A_HUB_QUOTA_MONTHLY_NANO", 0),
+		PriceInputNano:   envInt64Or("A2A_HUB_PRICE_INPUT_NANO", 8400),
+		PriceOutputNano:  envInt64Or("A2A_HUB_PRICE_OUTPUT_NANO", 36000),
+		PublicBaseURL:    strings.TrimRight(envOr("PUBLIC_BASE_URL", ""), "/"),
+		A2ABaseURL:       strings.TrimRight(envOr("A2A_HUB_A2A_BASE_URL", ""), "/"),
+		GHClientID:       envOr("A2A_HUB_GH_CLIENT_ID", ""),
+		GHClientSecret:   envOr("A2A_HUB_GH_CLIENT_SECRET", ""),
+		GHBaseURL:        strings.TrimRight(envOr("A2A_HUB_GH_BASE_URL", "https://github.com"), "/"),
+		GHAPIURL:         strings.TrimRight(envOr("A2A_HUB_GH_API_URL", "https://api.github.com"), "/"),
+		PublicURLBase:    strings.TrimRight(envOr("A2A_HUB_PUBLIC_URL", ""), "/"),
+		DevLogin:         envBoolOr("A2A_HUB_DEV_LOGIN", false),
+		HarnessURL:       strings.TrimRight(envOr("A2A_HUB_HARNESS_URL", "https://notext.me"), "/"),
 	}
 	ttl, err := parseTTL(envOr("A2A_HUB_SESSION_TTL", "30d"))
 	if err != nil {
@@ -115,6 +129,9 @@ func Load() (*Config, error) {
 	}
 	if cfg.LLMMaxTokens < 0 {
 		return nil, fmt.Errorf("config: A2A_HUB_LLM_MAX_TOKENS must not be negative, got %d", cfg.LLMMaxTokens)
+	}
+	if cfg.QuotaMonthlyNano < 0 || cfg.PriceInputNano < 0 || cfg.PriceOutputNano < 0 {
+		return nil, fmt.Errorf("config: quota/prices must not be negative (quota=%d in=%d out=%d)", cfg.QuotaMonthlyNano, cfg.PriceInputNano, cfg.PriceOutputNano)
 	}
 	return cfg, nil
 }
@@ -201,6 +218,16 @@ func envOr(key, fallback string) string {
 func envIntOr(key string, fallback int) int {
 	if v := strings.TrimSpace(os.Getenv(key)); v != "" {
 		if n, err := strconv.Atoi(v); err == nil {
+			return n
+		}
+	}
+	return fallback
+}
+
+// envInt64Or reads an int64 env value (the nano-ruble quota/prices).
+func envInt64Or(key string, fallback int64) int64 {
+	if v := strings.TrimSpace(os.Getenv(key)); v != "" {
+		if n, err := strconv.ParseInt(v, 10, 64); err == nil {
 			return n
 		}
 	}

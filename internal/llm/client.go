@@ -39,12 +39,14 @@ func NewClient(baseURL, model, apiKey string) *Client {
 
 // Message is one chat message. For assistant tool calls, ToolCalls is
 // set and Content may be empty; for tool results, Role is "tool" and
-// ToolCallID identifies the call.
+// ToolCallID identifies the call. Usage (non-streaming calls whose
+// upstream reported it) rides back to the quota meter on the message.
 type Message struct {
-	Role       string     `json:"role"`
-	Content    string     `json:"content"`
-	ToolCalls  []ToolCall `json:"tool_calls,omitempty"`
-	ToolCallID string     `json:"tool_call_id,omitempty"`
+	Role       string           `json:"role"`
+	Content    string           `json:"content"`
+	ToolCalls  []ToolCall       `json:"tool_calls,omitempty"`
+	ToolCallID string           `json:"tool_call_id,omitempty"`
+	Usage      *ChatUsageResult `json:"-"`
 }
 
 // ToolCall is one function call requested by the model.
@@ -87,6 +89,14 @@ type ChatRequest struct {
 	Stream bool `json:"stream,omitempty"`
 }
 
+// ChatUsage is the token usage of one completion (OpenAI-compatible
+// `usage`; the per-user quota meter). Some upstreams omit it — the
+// callers fall back to the engine's estimator.
+type ChatUsage struct {
+	PromptTokens     int64 `json:"prompt_tokens"`
+	CompletionTokens int64 `json:"completion_tokens"`
+}
+
 // ChatResponse is the parsed chat/completions response (subset).
 type ChatResponse struct {
 	ID      string `json:"id"`
@@ -95,11 +105,22 @@ type ChatResponse struct {
 		Message      Message `json:"message"`
 		FinishReason string  `json:"finish_reason"`
 	} `json:"choices"`
+	Usage *ChatUsage `json:"usage,omitempty"`
 }
 
 // Model is one entry of GET /models.
 type Model struct {
 	ID string `json:"id"`
+}
+
+// ChatUsageResult is what a completion call reports to the quota meter:
+// the REAL usage when the upstream returned it, or nil (the caller then
+// estimates). Chat fills it from the response's `usage` object;
+// ChatStream returns nil (estimated by the caller — some upstreams
+// reject stream_options, so it is not requested by default).
+type ChatUsageResult struct {
+	PromptTokens     int64
+	CompletionTokens int64
 }
 
 // Chat performs one chat completion and returns the assistant message.
@@ -134,6 +155,12 @@ func (c *Client) Chat(ctx context.Context, req ChatRequest) (*Message, error) {
 		slog.Int("tool_calls", len(msg.ToolCalls)),
 		slog.Duration("latency", time.Since(start)),
 	)
+	if parsed.Usage != nil {
+		msg.Usage = &ChatUsageResult{
+			PromptTokens:     parsed.Usage.PromptTokens,
+			CompletionTokens: parsed.Usage.CompletionTokens,
+		}
+	}
 	return &msg, nil
 }
 

@@ -297,6 +297,15 @@ func (d *Deps) hostedReply(ctx context.Context, agent *db.Agent, task *db.Task) 
 	// only answers within one).
 	cc := skills.NewCallContext(agent.ID, agent.Slug, task.ContextID, task.Via != skills.ViaContactAgent)
 
+	// §QUOTA (owner directive 2026-12-08): the RECEIVING agent's owner
+	// pays for inbound A2A generations — pre-check + meter sink.
+	quota := chat.Quota{DB: d.DB, MonthlyNano: d.Cfg.QuotaMonthlyNano,
+		PriceInputNano: d.Cfg.PriceInputNano, PriceOutputNano: d.Cfg.PriceOutputNano}
+	blocked, usageSink := quota.Gate(ctx, agent.OwnerUserID)
+	if blocked {
+		return nil, &Error{Code: codeInternalError, Message: "monthly token quota exceeded — the agent's owner budget is spent for this month"}
+	}
+
 	reply, guarded, err := d.Engine.RunGuarded(ctx, chat.Options{
 		System:  system,
 		History: history,
@@ -306,6 +315,7 @@ func (d *Deps) hostedReply(ctx context.Context, agent *db.Agent, task *db.Task) 
 		},
 		Guardrails: true,
 		Lang:       agent.PrimaryLanguage,
+		Usage:      usageSink,
 	})
 	if err != nil {
 		slog.Error("a2a: hosted reply failed", slog.Any("err", err))

@@ -178,7 +178,11 @@ A2A_HUB_LLM_MODEL=qwen-agent               # chat model id
 A2A_HUB_LLM_API_KEY=                       # optional; header omitted when empty
 A2A_HUB_ADDR=0.0.0.0:8080
 A2A_HUB_DB=tasks.db
-A2A_HUB_MAX_CTX_TOKENS=50000               # history budget (~4 chars/token)
+A2A_HUB_MAX_CTX_TOKENS=14000               # history budget (cyrillic-aware estimate)
+A2A_HUB_LLM_MAX_TOKENS=2000                # reply cap per LLM call (0 = uncapped)
+A2A_HUB_QUOTA_MONTHLY_NANO=100000000000    # per-user monthly LLM budget, nano-rubles (100 ₽; 0 = off)
+A2A_HUB_PRICE_INPUT_NANO=8400              # prompt price, nano-₽/token (8.4 ₽ / 1M tokens)
+A2A_HUB_PRICE_OUTPUT_NANO=36000            # completion price, nano-₽/token (36 ₽ / 1M tokens)
 PUBLIC_BASE_URL=                           # used in Agent Card URLs
 A2A_HUB_A2A_BASE_URL=                      # canonical A2A base (card URLs), e.g. https://a2a.notext.me
 A2A_HUB_GH_CLIENT_ID=                      # GitHub OAuth app (web login)

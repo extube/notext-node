@@ -100,6 +100,20 @@ func (d *Deps) postChat(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// §QUOTA (owner directive 2026-12-08): the per-user monthly LLM
+	// budget — checked BEFORE the user message is persisted (a 429 here
+	// must not lead to a duplicate turn via the sync fallback). The
+	// meter sink rides the engine run below (every round → the owner's
+	// day row).
+	quota := chat.Quota{DB: d.DB, MonthlyNano: d.Cfg.QuotaMonthlyNano,
+		PriceInputNano: d.Cfg.PriceInputNano, PriceOutputNano: d.Cfg.PriceOutputNano}
+	blocked, usageSink := quota.Gate(r.Context(), agent.OwnerUserID)
+	if blocked {
+		writeErr(w, http.StatusTooManyRequests, "quota_exceeded",
+			"monthly token quota exceeded — resets on the 1st")
+		return
+	}
+
 	if _, err := d.DB.AppendConversationMessage(r.Context(), conv.ID, "user", body.Message, ""); err != nil {
 		slog.Error("api: persist user message failed", slog.Any("err", err))
 		writeErr(w, http.StatusInternalServerError, "internal", "message persistence failed")
@@ -147,6 +161,7 @@ func (d *Deps) postChat(w http.ResponseWriter, r *http.Request) {
 		Persist:    toolPersist,
 		Guardrails: true,
 		Lang:       agent.PrimaryLanguage,
+		Usage:      usageSink,
 	})
 	if err != nil {
 		slog.Error("api: chat engine failed", slog.Any("err", err))

@@ -89,7 +89,31 @@ func (d *Deps) getMe(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"user":   userSummary{ID: user.ID, Login: user.Login, Name: user.Name, AvatarURL: user.AvatarURL},
 		"agents": out,
+		// §QUOTA (owner directive 2026-12-08): the TODAY usage + the daily
+		// budget — the chat header's burned-limit progress bar. nil when
+		// the quota is disabled (the front-end hides the bar).
+		"usage": d.todayUsage(r.Context(), user.ID),
 	})
+}
+
+// todayUsage builds the quota usage block of GET /api/me (nil when the
+// quota is disabled or the meter read fails — best-effort, the payload
+// never blocks).
+func (d *Deps) todayUsage(ctx context.Context, userID string) map[string]any {
+	if d.Cfg.QuotaDailyNano <= 0 {
+		return nil
+	}
+	usage, err := d.DB.DayUserUsage(ctx, userID, time.Now())
+	if err != nil {
+		slog.Warn("api: today usage read failed", slog.Any("err", err))
+		return nil
+	}
+	return map[string]any{
+		"prompt_tokens":     usage.PromptTokens,
+		"completion_tokens": usage.CompletionTokens,
+		"cost_nano":         db.UsageCostNano(usage.PromptTokens, usage.CompletionTokens, d.Cfg.PriceInputNano, d.Cfg.PriceOutputNano),
+		"limit_nano":        d.Cfg.QuotaDailyNano,
+	}
 }
 
 // listMyAgents handles GET /api/me/agents — the session user's agents only.

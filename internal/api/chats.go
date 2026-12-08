@@ -119,6 +119,10 @@ func (d *Deps) postChat(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Per-run call state: who is calling, in which conversation, with
+	// the outreach guardrail budgets open.
+	cc := skills.NewCallContext(agent.ID, agent.Slug, conv.ID, true)
+
 	toolPersist := func(m llm.Message) error {
 		role := m.Role
 		metadata := ""
@@ -138,7 +142,7 @@ func (d *Deps) postChat(w http.ResponseWriter, r *http.Request) {
 		History: history,
 		Tools:   skills.Definitions(),
 		Exec: func(ctx context.Context, name, args string) (string, error) {
-			return d.Skills.Execute(ctx, agent.ID, name, args)
+			return d.Skills.Execute(ctx, cc, name, args)
 		},
 		Persist:    toolPersist,
 		Guardrails: true,

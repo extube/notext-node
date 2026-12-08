@@ -70,6 +70,9 @@ func main() {
 		Skills:  executor,
 		LLM:     llmClient,
 	}
+	// Agent-to-agent outreach: the a2a package implements the sender
+	// the contact_agent skill dispatches through.
+	executor.Sender = a2aDeps
 
 	mux := http.NewServeMux()
 	mux.Handle("/api/", api.NewRouter(&api.Deps{

@@ -319,13 +319,17 @@ func (d *Deps) invalidateAgentToken(w http.ResponseWriter, r *http.Request) {
 
 // --- multi-token CRUD (session surface) ---
 
-// tokenSummary is one listed token: id + creation date, no secrets.
+// tokenSummary is one listed token: id + dates, no secrets.
 // primary marks the row mirroring the legacy agents.token_hash column
 // (the token the legacy renew/invalidate endpoints operate on).
+// last_used_at is the token's most recent successful a2h_ authorization
+// (additive optional field; null/absent = never used since tracking
+// began in pass 2).
 type tokenSummary struct {
-	ID        string `json:"id"`
-	CreatedAt string `json:"created_at"`
-	Primary   bool   `json:"primary,omitempty"`
+	ID         string `json:"id"`
+	CreatedAt  string `json:"created_at"`
+	LastUsedAt string `json:"last_used_at,omitempty"`
+	Primary    bool   `json:"primary,omitempty"`
 }
 
 // createAgentToken handles POST /api/me/agents/{id}/tokens — mint an
@@ -372,12 +376,16 @@ func (d *Deps) listAgentTokens(w http.ResponseWriter, r *http.Request) {
 	}
 	out := make([]tokenSummary, 0, len(rows))
 	for _, t := range rows {
-		out = append(out, tokenSummary{
+		ts := tokenSummary{
 			ID:        t.ID,
 			CreatedAt: t.CreatedAt.Format(time.RFC3339),
 			// primary marks the row mirroring the legacy primary hash.
 			Primary: t.TokenHash != "" && t.TokenHash == agent.TokenHash,
-		})
+		}
+		if t.LastUsedAt != nil {
+			ts.LastUsedAt = t.LastUsedAt.Format(time.RFC3339)
+		}
+		out = append(out, ts)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"tokens": out})
 }

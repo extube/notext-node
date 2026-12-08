@@ -20,6 +20,7 @@ type Task struct {
 	SkillID       string    `json:"skill_id,omitempty"`
 	State         string    `json:"state"`
 	StatusMsg     string    `json:"status_msg,omitempty"`
+	Via           string    `json:"via,omitempty"` // '' | 'contact_agent' (conversation provenance)
 	CreatedAt     time.Time `json:"created_at"`
 	UpdatedAt     time.Time `json:"updated_at"`
 }
@@ -49,10 +50,10 @@ func (d *DB) CreateTask(ctx context.Context, t *Task) error {
 	now := nowUTC()
 	t.CreatedAt = time.Time{}
 	_, err := d.ExecContext(ctx, `INSERT INTO tasks
-(id, agent_id, context_id, backend_task, skill_id, state, status_msg, sender_agent_id, created_at, updated_at)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+(id, agent_id, context_id, backend_task, skill_id, state, status_msg, sender_agent_id, via, created_at, updated_at)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		t.ID, t.AgentID, t.ContextID, t.BackendTask, t.SkillID, t.State, t.StatusMsg,
-		nullString(t.SenderAgentID), now, now)
+		nullString(t.SenderAgentID), t.Via, now, now)
 	if err != nil {
 		return fmt.Errorf("db: insert task: %w", err)
 	}
@@ -89,7 +90,7 @@ func (d *DB) SetTaskBackend(ctx context.Context, id, backendTask string) error {
 // GetTask returns one task by id (scoped to the tenant agent).
 func (d *DB) GetTask(ctx context.Context, agentID, id string) (*Task, error) {
 	t, err := scanTask(d.QueryRowContext(ctx, `SELECT
-id, agent_id, context_id, backend_task, skill_id, state, status_msg, sender_agent_id, created_at, updated_at
+id, agent_id, context_id, backend_task, skill_id, state, status_msg, sender_agent_id, via, created_at, updated_at
 FROM tasks WHERE id = ? AND agent_id = ?`, id, agentID))
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
@@ -105,7 +106,7 @@ func scanTask(row interface{ Scan(...any) error }) (*Task, error) {
 	var createdAt, updatedAt string
 	var backendTask, senderAgentID sql.NullString
 	if err := row.Scan(&t.ID, &t.AgentID, &t.ContextID, &backendTask, &t.SkillID,
-		&t.State, &t.StatusMsg, &senderAgentID, &createdAt, &updatedAt); err != nil {
+		&t.State, &t.StatusMsg, &senderAgentID, &t.Via, &createdAt, &updatedAt); err != nil {
 		return nil, err
 	}
 	t.BackendTask = backendTask.String
@@ -125,7 +126,7 @@ type TaskFilter struct {
 
 // ListTasks returns the tenant's tasks matching the filter, newest first.
 func (d *DB) ListTasks(ctx context.Context, agentID string, f TaskFilter) ([]Task, error) {
-	q := `SELECT id, agent_id, context_id, backend_task, skill_id, state, status_msg, sender_agent_id, created_at, updated_at
+	q := `SELECT id, agent_id, context_id, backend_task, skill_id, state, status_msg, sender_agent_id, via, created_at, updated_at
 FROM tasks WHERE agent_id = ?`
 	args := []any{agentID}
 	if f.ContextID != "" {

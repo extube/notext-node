@@ -42,10 +42,11 @@ const invalidatedHash = "invalidated"
 // is stored — never the plaintext token. TokenHash is internal (never
 // serialized): the API layer uses it only to flag the primary token.
 type AgentToken struct {
-	ID        string    `json:"id"`
-	AgentID   string    `json:"agent_id"`
-	TokenHash string    `json:"-"`
-	CreatedAt time.Time `json:"created_at"`
+	ID         string     `json:"id"`
+	AgentID    string     `json:"agent_id"`
+	TokenHash  string     `json:"-"`
+	CreatedAt  time.Time  `json:"created_at"`
+	LastUsedAt *time.Time `json:"last_used_at,omitempty"`
 }
 
 // RegisterAgent inserts a new agent with its initial skills and persona
@@ -395,11 +396,13 @@ RETURNING id, agent_id, token_hash, created_at`,
 	return t, nil
 }
 
-// ListAgentTokens returns the agent's active tokens (id + created date,
-// hashes only at rest and never exposed), oldest first.
+// ListAgentTokens returns the agent's active tokens (id + dates, hashes
+// only at rest and never exposed), oldest first. last_used_at is the
+// time of the token's most recent successful a2h_ authorization (nil =
+// never used since tracking began).
 func (d *DB) ListAgentTokens(ctx context.Context, agentID string) ([]AgentToken, error) {
 	rows, err := d.QueryContext(ctx,
-		`SELECT id, agent_id, token_hash, created_at FROM agent_tokens WHERE agent_id = ?
+		`SELECT id, agent_id, token_hash, created_at, last_used_at FROM agent_tokens WHERE agent_id = ?
 ORDER BY created_at, id`, agentID)
 	if err != nil {
 		return nil, fmt.Errorf("db: list agent tokens: %w", err)
@@ -409,13 +412,33 @@ ORDER BY created_at, id`, agentID)
 	for rows.Next() {
 		var t AgentToken
 		var createdAt string
-		if err := rows.Scan(&t.ID, &t.AgentID, &t.TokenHash, &createdAt); err != nil {
+		var lastUsed sql.NullString
+		if err := rows.Scan(&t.ID, &t.AgentID, &t.TokenHash, &createdAt, &lastUsed); err != nil {
 			return nil, fmt.Errorf("db: scan agent token: %w", err)
 		}
 		t.CreatedAt = parseTime(createdAt)
+		if lastUsed.Valid && lastUsed.String != "" {
+			lu := parseTime(lastUsed.String)
+			if !lu.IsZero() {
+				t.LastUsedAt = &lu
+			}
+		}
 		out = append(out, t)
 	}
 	return out, rows.Err()
+}
+
+// TouchAgentToken stamps the last-use time of a token hash. Called on
+// every successful a2h_ authorization. Failures are reported to the
+// caller (which logs them without the hash) and never block the
+// already-granted request.
+func (d *DB) TouchAgentToken(ctx context.Context, tokenHash string) error {
+	_, err := d.ExecContext(ctx,
+		`UPDATE agent_tokens SET last_used_at = ? WHERE token_hash = ?`, nowUTC(), tokenHash)
+	if err != nil {
+		return fmt.Errorf("db: touch agent token: %w", err)
+	}
+	return nil
 }
 
 // RevokeAgentTokenByID deletes one token row of the agent by token id.

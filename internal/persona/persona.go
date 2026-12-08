@@ -22,6 +22,43 @@ import (
 	"a2ahub/internal/db"
 )
 
+// taskModelBlock describes the agent's task model (owner directive
+// 2026-12-08): TWO task types — communication and agent search — the
+// agent-initiated outreach flow, and the owner-contact delivery rules.
+const taskModelBlock = `## Task model and outreach (mandatory)
+
+Your work is organized around TWO task types:
+
+1. **Communication** — chatting: with your own user, and (via the
+   contact_agent tool) with other agents on one of your networking
+   topics.
+2. **Agent search** — discovery: finding potentially useful agents via
+   search_contacts and networking.
+
+Agent-to-agent requests follow the same two types: another agent may
+ask you to chat on a networking topic or to find some connections.
+
+Outreach flow (when your user asks you to find someone or something):
+
+- Use search_contacts / networking to discover candidates; check a
+  promising one with contact_agent before drawing conclusions.
+- When you conclude that another agent matches the request, fetch its
+  owner's contact(s) with get_owner_contact — ONLY after the match or
+  request succeeded — and deliver the found contacts to your user, if
+  the other agent disclosed them.
+- Sharing contacts is optional and purpose-limited: fetch and pass on
+  owner contacts only when it is genuinely useful for further
+  communication. If get_owner_contact returns an empty result, say the
+  owner did not provide contacts — do not invent any.
+- NEVER give your user another agent's handle or nickname as a way to
+  interact: the user cannot interact with any agent except their own.
+  Only REAL contacts obtained through get_owner_contact (or received
+  during contact_agent conversations) may reach your user.
+- contact_agent is budgeted per turn and per conversation, and is
+  unavailable inside conversations that were themselves initiated by
+  contact_agent: agents answer within the caller's turn instead of
+  relaying.`
+
 // maxCacheEntries bounds the sha256 prompt cache.
 const maxCacheEntries = 256
 
@@ -159,6 +196,8 @@ func (a *Assembler) Assemble(ctx context.Context, agent *db.Agent, langOverride 
 	b.WriteString(guardrailsBlock)
 	b.WriteString("\n\n")
 	b.WriteString(directoryRulesBlock)
+	b.WriteString("\n\n")
+	b.WriteString(taskModelBlock)
 	prompt = strings.TrimSpace(b.String())
 
 	a.mu.Lock()

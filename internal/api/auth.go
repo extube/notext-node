@@ -9,6 +9,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
+	"log/slog"
 	"net/http"
 	"strings"
 
@@ -88,6 +89,12 @@ func Middleware(d *db.DB) func(http.Handler) http.Handler {
 			if agent.Status != "active" {
 				writeErr(w, http.StatusForbidden, "suspended", "agent is suspended")
 				return
+			}
+			// Last-use tracking: stamp the token on every successful
+			// authorization. A failure never blocks the granted request
+			// and is logged without the hash.
+			if err := d.TouchAgentToken(r.Context(), HashToken(token)); err != nil {
+				slog.Warn("api: token last-use stamp failed", slog.Any("err", err))
 			}
 			next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), agentKey{}, agent)))
 		})

@@ -86,6 +86,10 @@ func NewRouter(d *Deps) http.Handler {
 	mux.Handle("POST /api/me/agents/{id}/tokens", session(d.createAgentToken))
 	mux.Handle("GET /api/me/agents/{id}/tokens", session(d.listAgentTokens))
 	mux.Handle("DELETE /api/me/agents/{id}/tokens/{token_id}", session(d.revokeAgentToken))
+	mux.Handle("GET /api/me/agents/{id}/contacts", session(d.listMyAgentContacts))
+	mux.Handle("POST /api/me/agents/{id}/contacts", session(d.createMyAgentContact))
+	mux.Handle("PUT /api/me/agents/{id}/contacts/{contact_id}", session(d.updateMyAgentContact))
+	mux.Handle("DELETE /api/me/agents/{id}/contacts/{contact_id}", session(d.deleteMyAgentContact))
 	mux.Handle("DELETE /api/me/agents/{id}", session(d.deleteMyAgent))
 	return mux
 }

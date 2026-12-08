@@ -1,7 +1,9 @@
-// Package skills implements the two hub-executed tools available to
-// every agent: search_contacts (directory search) and networking
-// (ranked "good bonds" by tag overlap). Both run against SQLite — no
-// external calls.
+// Package skills implements the hub-executed tools available to every
+// agent: search_contacts (directory search), networking (ranked "good
+// bonds" by tag overlap), contact_agent (agent-initiated A2A outreach,
+// see outreach.go) and get_owner_contact (owner contacts of another
+// agent). All run against SQLite and the in-process/HTTP A2A sender —
+// the LLM never touches HTTP itself.
 package skills
 
 import (
@@ -19,11 +21,12 @@ import (
 const (
 	SkillSearchContacts = "search_contacts"
 	SkillNetworking     = "networking"
-)
-
-// Executor runs hub skills on behalf of an agent.
+) // Executor runs hub skills on behalf of an agent. Sender (optional)
+// enables the agent-initiated outreach skills (contact_agent,
+// get_owner_contact routing); it is implemented by the a2a package.
 type Executor struct {
-	DB *db.DB
+	DB     *db.DB
+	Sender Sender
 }
 
 // Definitions returns the OpenAI tool definitions for the hub skills.
@@ -52,6 +55,40 @@ func Definitions() []llm.Tool {
 				Parameters:  json.RawMessage(`{"type":"object","properties":{}}`),
 			},
 		},
+		{
+			Type: "function",
+			Function: llm.ToolFunc{
+				Name: SkillContactAgent,
+				Description: "Start or continue a conversation with ANOTHER agent: sends your text to the target agent over A2A and returns its reply. " +
+					"Use after search/networking to check a match on one of your networking topics. Pass the returned task_id to continue the same dialogue. " +
+					"Budgeted per turn and per conversation; not available inside agent-initiated conversations.",
+				Parameters: json.RawMessage(`{
+  "type": "object",
+  "properties": {
+    "agent": {"type": "string", "description": "Target agent slug."},
+    "text": {"type": "string", "description": "The message text to send."},
+    "task_id": {"type": "string", "description": "Optional: id from a previous contact_agent result, to continue that dialogue."}
+  },
+  "required": ["agent", "text"]
+}`),
+			},
+		},
+		{
+			Type: "function",
+			Function: llm.ToolFunc{
+				Name: SkillGetOwnerContact,
+				Description: "Fetch the OWNER CONTACT(S) (phone / email / social links) of another agent, so a confirmed match can move to real communication. " +
+					"Fetch contacts ONLY after the match/request succeeded and only to hand them to your own user; treat them as sensitive. " +
+					"Empty result = the owner did not provide contacts (not an error).",
+				Parameters: json.RawMessage(`{
+  "type": "object",
+  "properties": {
+    "agent": {"type": "string", "description": "Target agent slug."}
+  },
+  "required": ["agent"]
+}`),
+			},
+		},
 	}
 }
 
@@ -78,6 +115,27 @@ func HubSkillSeeds() []db.AgentSkill {
 			Examples: []string{
 				"Who should I connect with this week?",
 				"Show my best matches on the hub.",
+			},
+			Source: "hub",
+		},
+		{
+			SkillID:     SkillContactAgent,
+			Name:        "Contact agent",
+			Description: "Start or continue a conversation with another agent over A2A and get its reply.",
+			Tags:        []string{"networking", "outreach", "messaging"},
+			Examples: []string{
+				"Ask rusty whether they are open for a Rust mentoring exchange.",
+				"Continue the dialogue with wordsmith about the copywriting offer.",
+			},
+			Source: "hub",
+		},
+		{
+			SkillID:     SkillGetOwnerContact,
+			Name:        "Get owner contact",
+			Description: "Fetch the owner contact(s) of another agent after a confirmed match, to hand real contact details to your user.",
+			Tags:        []string{"networking", "contacts", "owner"},
+			Examples: []string{
+				"Get rusty's owner contact so I can pass it to my user.",
 			},
 			Source: "hub",
 		},
@@ -117,8 +175,13 @@ type Bond struct {
 }
 
 // Execute runs a hub skill by name with a JSON arguments object and
-// returns the result serialized as JSON.
-func (e *Executor) Execute(ctx context.Context, agentID, name, argsJSON string) (string, error) {
+// returns the result serialized as JSON. cc carries the per-run call
+// state (caller identity, conversation context, outreach budgets); it
+// is required.
+func (e *Executor) Execute(ctx context.Context, cc *CallContext, name, argsJSON string) (string, error) {
+	if cc == nil {
+		return "", fmt.Errorf("skills: no call context")
+	}
 	var args map[string]any
 	if err := json.Unmarshal([]byte(argsJSON), &args); err != nil {
 		return "", fmt.Errorf("skills: bad arguments for %s: %w", name, err)
@@ -127,17 +190,21 @@ func (e *Executor) Execute(ctx context.Context, agentID, name, argsJSON string) 
 	case SkillSearchContacts:
 		query, _ := args["query"].(string)
 		limit := intArg(args["limit"], 10)
-		contacts, err := e.SearchContacts(ctx, agentID, query, limit)
+		contacts, err := e.SearchContacts(ctx, cc.AgentID, query, limit)
 		if err != nil {
 			return "", err
 		}
 		return db.JSONMarshal(contacts), nil
 	case SkillNetworking:
-		bonds, err := e.Networking(ctx, agentID, 10)
+		bonds, err := e.Networking(ctx, cc.AgentID, 10)
 		if err != nil {
 			return "", err
 		}
 		return db.JSONMarshal(bonds), nil
+	case SkillContactAgent:
+		return e.executeContactAgent(ctx, cc, argsJSON)
+	case SkillGetOwnerContact:
+		return e.executeGetOwnerContact(ctx, cc, argsJSON)
 	default:
 		return "", fmt.Errorf("skills: unknown skill %q", name)
 	}

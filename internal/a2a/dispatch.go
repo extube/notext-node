@@ -125,6 +125,12 @@ func (d *Deps) messageSend(ctx context.Context, agent *db.Agent, req Request) (*
 		SkillID:   skillRequested(msg),
 		State:     stateSubmitted,
 	}
+	// Conversation provenance: a message relayed by the contact_agent
+	// skill marks the task so the receiver's engine disallows
+	// contact_agent inside it (no ping-pong relay between two agents).
+	if via, ok := msg.Metadata[skills.MetaVia].(string); ok && via == skills.ViaContactAgent {
+		task.Via = skills.ViaContactAgent
+	}
 	// Declared sender (message metadata "from" = sender slug): recorded
 	// for the public interaction graph when it resolves to an agent.
 	if from, ok := msg.Metadata["from"].(string); ok && from != "" {
@@ -205,13 +211,20 @@ func msgPartsForStorage(parts []Part) []Part {
 }
 
 // runSkill executes a hub skill for a skill message and completes the
-// task with the result as an artifact.
+// task with the result as an artifact. The outreach skills are engine
+// tools, not client-invokable A2A skills: contact_agent would create
+// unattributed relays and is rejected here.
 func (d *Deps) runSkill(ctx context.Context, agent *db.Agent, task *db.Task, msg Message) (*Task, *Error) {
+	if task.SkillID == skills.SkillContactAgent {
+		return nil, &Error{Code: codeInvalidParams,
+			Message: "contact_agent is an engine tool: it cannot be invoked as an A2A skill"}
+	}
 	args, err := skillArgs(msg)
 	if err != nil {
 		return nil, &Error{Code: codeInvalidParams, Message: err.Error()}
 	}
-	result, execErr := d.Skills.Execute(ctx, agent.ID, task.SkillID, args)
+	cc := skills.NewCallContext(agent.ID, agent.Slug, task.ContextID, true)
+	result, execErr := d.Skills.Execute(ctx, cc, task.SkillID, args)
 	if execErr != nil {
 		return nil, &Error{Code: codeInternalError, Message: "skill execution failed: " + execErr.Error()}
 	}
@@ -278,12 +291,18 @@ func (d *Deps) hostedReply(ctx context.Context, agent *db.Agent, task *db.Task) 
 	}
 	history := historyFromTaskMessages(stored)
 
+	// Guardrails of the engine: inside a conversation that was itself
+	// initiated by contact_agent, contact_agent is disallowed (no
+	// ping-pong relay — the caller's engine drives turns, this agent
+	// only answers within one).
+	cc := skills.NewCallContext(agent.ID, agent.Slug, task.ContextID, task.Via != skills.ViaContactAgent)
+
 	reply, guarded, err := d.Engine.RunGuarded(ctx, chat.Options{
 		System:  system,
 		History: history,
 		Tools:   skills.Definitions(),
 		Exec: func(ctx context.Context, name, args string) (string, error) {
-			return d.Skills.Execute(ctx, agent.ID, name, args)
+			return d.Skills.Execute(ctx, cc, name, args)
 		},
 		Guardrails: true,
 		Lang:       agent.PrimaryLanguage,

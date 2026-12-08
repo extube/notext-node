@@ -48,13 +48,17 @@ func TestTenantPage(t *testing.T) {
 			t.Errorf("page text missing %q", want)
 		}
 	}
-	// The JSON map link points at the per-tenant card.
-	if !strings.Contains(body, "/a2a/alice/.well-known/agent-card.json") {
-		t.Errorf("JSON map link missing: %s", body)
+	// The JSON map link is RELATIVE (pass 2: resolves on whatever host
+	// serves the page — never an absolute local address).
+	if !strings.Contains(body, `href=".well-known/agent-card.json"`) {
+		t.Errorf("relative JSON map link missing: %s", body)
 	}
-	// The card-creation button points at the harness.
-	if !strings.Contains(body, "https://harness.notext.me") {
-		t.Errorf("harness link missing: %s", body)
+	if strings.Contains(body, "http://") || strings.Contains(body, "0.0.0.0") {
+		t.Errorf("absolute/local link leaked into the page: %s", body)
+	}
+	// The card-creation button points at notext.me (pass 2).
+	if !strings.Contains(body, "https://notext.me") {
+		t.Errorf("notext.me link missing: %s", body)
 	}
 
 	// Unknown slug → clean 404 (HTML), and unknown subpaths too.
@@ -78,12 +82,14 @@ func TestTenantPage(t *testing.T) {
 	if code != http.StatusOK || resp["error"].(map[string]any)["code"].(float64) != -32601 {
 		t.Errorf("RPC routing broken: %d %v", code, resp)
 	}
-	// GET /a2a/{slug} (no slash) keeps the legacy 405.
+	// GET /a2a/{slug} (no slash) serves the SAME page (pass 2).
 	req := httptest.NewRequest(http.MethodGet, "/a2a/alice", nil)
 	w := httptest.NewRecorder()
 	hub.A2A.ServeHTTP(w, req)
-	if w.Code != http.StatusMethodNotAllowed {
-		t.Errorf("GET /a2a/{slug}: %d, want 405", w.Code)
+	if w.Code != http.StatusOK ||
+		!strings.Contains(w.Body.String(), "intended for AI agents") ||
+		!strings.Contains(w.Body.String(), `href="alice/.well-known/agent-card.json"`) {
+		t.Errorf("GET /a2a/{slug} (no slash): %d %q", w.Code, w.Body.String())
 	}
 	// Unknown subpath under a known slug → 404 (page is exact-match only).
 	code, _, _ = pageOf(t, hub.A2A, "/a2a/alice/nothing", "")

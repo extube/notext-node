@@ -87,8 +87,8 @@ func TestHubCardShape(t *testing.T) {
 		t.Errorf("streaming must be false")
 	}
 	skillsList := card["skills"].([]any)
-	if len(skillsList) != 2 {
-		t.Errorf("hub card must advertise the 2 hub skills, got %d", len(skillsList))
+	if len(skillsList) != 4 {
+		t.Errorf("hub card must advertise the 4 hub skills, got %d", len(skillsList))
 	}
 }
 
@@ -115,8 +115,8 @@ func TestTenantCardShape(t *testing.T) {
 		t.Errorf("interface: %+v", iface)
 	}
 	skillsList := card["skills"].([]any)
-	if len(skillsList) != 3 {
-		t.Errorf("want 3 skills (custom + 2 hub), got %d", len(skillsList))
+	if len(skillsList) != 5 {
+		t.Errorf("want 5 skills (custom + 4 hub), got %d", len(skillsList))
 	}
 	// Unknown slug → 404 JSON.
 	if code, _ := get(t, hub.A2A, "/a2a/nobody/.well-known/agent-card.json"); code != http.StatusNotFound {
@@ -353,12 +353,13 @@ func TestMessageSendValidationAndUnknownMethods(t *testing.T) {
 	if resp["error"].(map[string]any)["code"].(float64) != -32003 {
 		t.Errorf("unknown slug: %v", resp)
 	}
-	// GET on the RPC endpoint → 405.
+	// GET on the RPC endpoint → the human-facing page (pass 2: served on
+	// both the slash and no-slash routes).
 	req := httptest.NewRequest(http.MethodGet, "/a2a/v", nil)
 	w := httptest.NewRecorder()
 	hub.A2A.ServeHTTP(w, req)
-	if w.Code != http.StatusMethodNotAllowed {
-		t.Errorf("GET on /a2a/v: %d", w.Code)
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "intended for AI agents") {
+		t.Errorf("GET on /a2a/v: %d %q", w.Code, w.Body.String())
 	}
 }
 

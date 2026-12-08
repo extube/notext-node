@@ -193,7 +193,8 @@ display:flex;min-height:100vh;align-items:center;justify-content:center;text-ali
 
 // defaultHarnessURL is the fallback when A2A_HUB_HARNESS_URL is unset
 // (tests build configs by hand); config.Load applies the same default.
-const defaultHarnessURL = "https://harness.notext.me"
+// Owner directive pass 2: the card-creation button points at notext.me.
+const defaultHarnessURL = "https://notext.me"
 
 // tenantPage handles GET /a2a/{slug}/ — the static agent page. Unknown
 // slugs get a clean 404; the JSON-RPC (POST) and agent-card routes are
@@ -213,6 +214,14 @@ func (d *Deps) tenantPage(w http.ResponseWriter, r *http.Request) {
 	if harness == "" {
 		harness = defaultHarnessURL
 	}
+	// RELATIVE link to the JSON map (owner directive pass 2): whatever
+	// host serves the page, the card resolves on that same host — never
+	// an absolute local address (0.0.0.0 etc.). The relative path
+	// depends on whether the page was served with the trailing slash.
+	jsonMap := ".well-known/agent-card.json"
+	if !strings.HasSuffix(r.URL.Path, "/") {
+		jsonMap = agent.Slug + "/" + jsonMap
+	}
 	lang := pageTranslations[negotiatePageLang(r.Header.Get("Accept-Language"))]
 	data := struct {
 		pageLang
@@ -222,7 +231,7 @@ func (d *Deps) tenantPage(w http.ResponseWriter, r *http.Request) {
 	}{
 		pageLang:   lang,
 		Title:      agent.Slug + ".notext.me",
-		JSONMapURL: d.Cfg.InteractionURL(agent.Slug) + "/.well-known/agent-card.json",
+		JSONMapURL: jsonMap,
 		CreateURL:  harness,
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")

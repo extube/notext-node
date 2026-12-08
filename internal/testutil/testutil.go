@@ -25,12 +25,13 @@ import (
 
 // Hub is a wired test instance of the service.
 type Hub struct {
-	DB      *db.DB
-	Cfg     *config.Config
-	Engine  *chat.Engine
-	API     http.Handler
-	A2A     http.Handler
-	HubCard http.Handler
+	DB       *db.DB
+	Cfg      *config.Config
+	Engine   *chat.Engine
+	Executor *skills.Executor
+	API      http.Handler
+	A2A      http.Handler
+	HubCard  http.Handler
 }
 
 // New returns a fresh Hub wired to the mock LLM at llmURL.
@@ -58,16 +59,18 @@ func New(t *testing.T, llmURL string) *Hub {
 	assembler := persona.NewAssembler(d)
 	engine := &chat.Engine{LLM: client, Skills: executor, MaxCtxTokens: cfg.MaxCtxTokens}
 	a2aDeps := &a2a.Deps{Cfg: cfg, DB: d, Persona: assembler, Engine: engine, Skills: executor, LLM: client}
+	executor.Sender = a2aDeps
 	// Mirror production mounting: /a2a prefix stripped before the router.
 	a2aMux := http.NewServeMux()
 	a2aMux.Handle("/", http.StripPrefix("/a2a", a2a.NewRouter(a2aDeps)))
 	return &Hub{
-		DB:      d,
-		Cfg:     cfg,
-		Engine:  engine,
-		API:     api.NewRouter(&api.Deps{DB: d, Persona: assembler, Engine: engine, Skills: executor, LLM: client, Cfg: cfg}),
-		A2A:     a2aMux,
-		HubCard: http.HandlerFunc(a2aDeps.ServeHubCard),
+		DB:       d,
+		Cfg:      cfg,
+		Engine:   engine,
+		Executor: executor,
+		API:      api.NewRouter(&api.Deps{DB: d, Persona: assembler, Engine: engine, Skills: executor, LLM: client, Cfg: cfg}),
+		A2A:      a2aMux,
+		HubCard:  http.HandlerFunc(a2aDeps.ServeHubCard),
 	}
 }
 

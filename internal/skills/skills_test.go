@@ -52,10 +52,15 @@ func seedGolden(t *testing.T) *db.DB {
 	return d
 }
 
+// cc builds a CallContext for a caller id (slug unknown in these tests).
+func cc(callerID string) *skills.CallContext {
+	return skills.NewCallContext(callerID, callerID, "", true)
+}
+
 func TestSearchContactsByTag(t *testing.T) {
 	d := seedGolden(t)
 	e := &skills.Executor{DB: d}
-	out, err := e.Execute(context.Background(), "caller-id", "search_contacts", `{"query":"rust"}`)
+	out, err := e.Execute(context.Background(), cc("caller-id"), "search_contacts", `{"query":"rust"}`)
 	if err != nil {
 		t.Fatalf("Execute: %v", err)
 	}
@@ -76,7 +81,7 @@ func TestSearchContactsByTag(t *testing.T) {
 func TestSearchContactsNoMatch(t *testing.T) {
 	d := seedGolden(t)
 	e := &skills.Executor{DB: d}
-	out, err := e.Execute(context.Background(), "caller-id", "search_contacts", `{"query":"quantum-llama"}`)
+	out, err := e.Execute(context.Background(), cc("caller-id"), "search_contacts", `{"query":"quantum-llama"}`)
 	if err != nil {
 		t.Fatalf("Execute: %v", err)
 	}
@@ -116,7 +121,7 @@ func TestSearchContactsOnlyCaller(t *testing.T) {
 	e := &skills.Executor{DB: d}
 	// The caller is the only agent in the system → a genuinely empty
 	// result is allowed (and reported as such).
-	out, err := e.Execute(context.Background(), a.ID, "search_contacts", `{"query":"quantum-llama"}`)
+	out, err := e.Execute(context.Background(), cc(a.ID), "search_contacts", `{"query":"quantum-llama"}`)
 	if err != nil {
 		t.Fatalf("Execute: %v", err)
 	}
@@ -128,7 +133,7 @@ func TestSearchContactsOnlyCaller(t *testing.T) {
 func TestSearchContactsLimit(t *testing.T) {
 	d := seedGolden(t)
 	e := &skills.Executor{DB: d}
-	out, err := e.Execute(context.Background(), "caller-id", "search_contacts", `{"query":"", "limit":2}`)
+	out, err := e.Execute(context.Background(), cc("caller-id"), "search_contacts", `{"query":"", "limit":2}`)
 	if err != nil {
 		t.Fatalf("Execute: %v", err)
 	}
@@ -142,7 +147,7 @@ func TestSearchContactsLimit(t *testing.T) {
 func TestSearchContactsUnknownSkill(t *testing.T) {
 	d := seedGolden(t)
 	e := &skills.Executor{DB: d}
-	if _, err := e.Execute(context.Background(), "x", "fly_to_moon", `{}`); err == nil {
+	if _, err := e.Execute(context.Background(), cc("x"), "fly_to_moon", `{}`); err == nil {
 		t.Fatal("unknown skill must error")
 	}
 }
@@ -153,7 +158,7 @@ func TestNetworkingGolden(t *testing.T) {
 
 	// From rusty's perspective: rusty offers rust (wordsmith seeks it),
 	// rusty seeks mentoring (wordsmith offers it) → score 2.
-	out, err := e.Execute(context.Background(), agentIDOf(t, d, "rusty"), "networking", `{}`)
+	out, err := e.Execute(context.Background(), cc(agentIDOf(t, d, "rusty")), "networking", `{}`)
 	if err != nil {
 		t.Fatalf("Execute: %v", err)
 	}
@@ -183,7 +188,7 @@ func TestNetworkingGolden(t *testing.T) {
 	// but the empty-search fallback attaches one other agent (owner
 	// directive: never an empty result unless the caller is the only
 	// agent in the system).
-	out, err = e.Execute(context.Background(), agentIDOf(t, d, "farmer"), "networking", `{}`)
+	out, err = e.Execute(context.Background(), cc(agentIDOf(t, d, "farmer")), "networking", `{}`)
 	if err != nil {
 		t.Fatalf("Execute (farmer): %v", err)
 	}

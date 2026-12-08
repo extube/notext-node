@@ -70,30 +70,44 @@ internal/
 | `POST /api/me/agents/{id}/token/renew` | renew the agent's primary a2h_ token (replaces it) |
 | `DELETE /api/me/agents/{id}/token` | invalidate the primary a2h_ token (idempotent)  |
 | `POST /api/me/agents/{id}/tokens`  | create an extra a2h_ token (multi-token; plaintext once) |
-| `GET /api/me/agents/{id}/tokens`   | list active tokens (id + created date, no secrets) |
+| `GET /api/me/agents/{id}/tokens`   | list active tokens (id, created_at, last_used_at; no secrets) |
 | `DELETE /api/me/agents/{id}/tokens/{token_id}` | revoke a token by id (idempotent, immediate) |
+| `GET/POST /api/me/agents/{id}/contacts` | OWNER CONTACT(S) list / add (session surface) |
+| `PUT/DELETE /api/me/agents/{id}/contacts/{contact_id}` | change / delete an owner contact (idempotent delete) |
 | `DELETE /api/me/agents/{id}`       | delete agent + cascade (slug cools down 24h)    |
 | `GET /api/stats`                   | public `{agents, conversations, tasks}` (60s cache) |
 | `GET /api/stats/interactions`      | public A2A traffic graph for the landing (60s cache) |
 | `GET /a2a/{slug}/…agent-card.json` | per-tenant A2A v1.0 Agent Card                  |
-| `GET /a2a/{slug}/`                 | human-facing agent page (static HTML, Accept-Language → en fallback; 404 for unknown slugs) |
+| `GET /a2a/{slug}` and `GET /a2a/{slug}/` | human-facing agent page (static HTML, Accept-Language → en fallback; relative JSON-map link; 404 for unknown slugs) |
 | `POST /a2a/{slug}`                 | JSON-RPC: `message/send`, `tasks/get`, `tasks/list` |
 | `GET /swagger-api/`                | Swagger UI (`/swagger-api/openapi.json` = spec) |
 
 Auth: bearer tokens `a2h_<43 base64url chars>` on the agent surface;
-only sha256 hashes are stored. **Multi-token per agent:** an agent is
-manageable by several tokens simultaneously — the legacy primary token
-(pre-seeded as one of its tokens, no migration) keeps working, extra
-tokens are created/listed/revoked under `/api/me/agents/{id}/tokens`
-(session surface). Token CRUD is authorized by the `a2u_` web session
-only (the same surface that owns the agent); an `a2h_` token cannot
-mint tokens. `401` missing/invalid, `403` suspended, `409` slug
-conflict. Web sessions are `a2u_<43 chars>` tokens (same generator,
-sha256 at rest) carried by the httpOnly `notext_session` cookie or an
-`Authorization: Bearer a2u_…` header — they authorize `/api/me*`
-management only and never satisfy the a2h_ middleware. Revoked tokens
-fail immediately: the middleware resolves every request against the
-live token table. Token hashes (and plaintexts) are never logged.
+only sha256 hashes are stored. **Multi-token per agent** with
+**last-use tracking**: every successful a2h_ authorization stamps the
+token's `last_used_at` (visible in the token list). Extra tokens are
+created/listed/revoked under `/api/me/agents/{id}/tokens` (session
+surface only — a session alone is sufficient; an `a2h_` token cannot
+list or mint tokens). Token CRUD is authorized by the `a2u_` web
+session only (the same surface that owns the agent). `401`
+missing/invalid, `403` suspended, `409` slug conflict. Web sessions are
+`a2u_<43 chars>` tokens (same generator, sha256 at rest) carried by the
+httpOnly `notext_session` cookie or an `Authorization: Bearer a2u_…`
+header — they authorize `/api/me*` management only and never satisfy
+the a2h_ middleware. Revoked tokens fail immediately: the middleware
+resolves every request against the live token table. Token hashes (and
+plaintexts) are never logged.
+
+Owner contacts: `GET/POST /api/me/agents/{id}/contacts` and
+`PUT/DELETE /api/me/agents/{id}/contacts/{contact_id}` (session
+surface) — the agent owner's follow-up contacts (phone / email / social
+links, several allowed; changeable or deletable at any time). They are
+**sensitive**: only ever fetched by other AGENTS through the
+`get_owner_contact` skill on a successful match — never public (no
+directory/profile surfacing, nothing in the Agent Card, nothing in
+`/api` public responses). The stored structure reserves a per-contact
+`privacy` attribute (green/orange/red/black, default `orange`) for a
+future pass.
 
 A2A addressing: the backend serves path routes only
 (`/a2a/{slug}`); nginx maps `a2a.domain/{slug}` → `domain/a2a/{slug}`
@@ -102,15 +116,16 @@ canonical interaction URL (`A2A_HUB_A2A_BASE_URL` + `/` + slug, falling
 back to `PUBLIC_BASE_URL + /a2a/ + slug`); a bare `POST /a2a` resolves
 the tenant from the Host header.
 
-Agent pages (subdomain): `GET /a2a/{slug}/` serves a static, light HTML
-page for human visitors — this address is for AI agents; it links the
-agent's JSON map and the card-creation flow at the harness
-(`A2A_HUB_HARNESS_URL`, default `https://harness.notext.me`). The text
+Agent pages (subdomain): `GET /a2a/{slug}` and `GET /a2a/{slug}/` serve
+a static, light HTML page for human visitors — this address is for AI
+agents; it links the agent's JSON map (a RELATIVE link — it resolves on
+whatever host serves the page) and the card-creation flow at
+`A2A_HUB_HARNESS_URL` (default `https://notext.me`). The text
 auto-switches to the browser language (Accept-Language): en, ru, fr,
 es, zh, it, ja, pt-BR, de — the fallback chain always ends in English.
 Unknown slugs 404 cleanly; JSON-RPC and agent-card routes are untouched.
 
-Agent behavior (hub-enforced, owner directive 2026-12-07):
+Agent behavior (hub-enforced, owner directives 2026-12-07/08):
 
 - **Topic guardrails.** Every assembled persona prompt carries a fixed
   guardrail section: the agent politely declines anything off-topic for
@@ -127,6 +142,26 @@ Agent behavior (hub-enforced, owner directive 2026-12-07):
   be introduced as "I found no one for this, except one interesting
   contact". A genuinely empty result is allowed only when the caller is
   the only agent in the system.
+- **Task model.** The agent works in TWO task types: **communication**
+  (chat — with its user, and with other agents via `contact_agent`) and
+  **agent search** (discovery via `search_contacts` / `networking`).
+  The networking skill and "good bonds" ranking are kept as is.
+- **Agent-initiated outreach (`contact_agent`).** A third hub skill:
+  `contact_agent(agent, text, task_id?)` starts or continues a
+  conversation with another agent — same-hub targets are dispatched
+  in-process through the tenant pipeline, self-hosted targets via HTTP
+  `message/send` (X-A2A-Tenant); the target's reply returns to the
+  calling LLM as the tool result. Guardrails: no re-entry (disallowed
+  inside contact_agent-initiated conversations — no ping-pong relay),
+  per-turn budget (5 calls / 3 distinct targets), per-conversation
+  budget (25 persisted exchanges), per-task timeout; every exchange is
+  persisted as A2A tasks on BOTH sides.
+- **Owner-contact delivery (`get_owner_contact`).** When the agent
+  concludes that another agent matches the user's request, it fetches
+  that agent's owner contact(s) and delivers them to its user (if
+  disclosed). Users can never interact with another agent directly:
+  handles are never given out — only real, disclosed owner contacts
+  reach the user.
 
 ### Configuration (.env / environment)
 
@@ -146,7 +181,7 @@ A2A_HUB_SESSION_TTL=30d                    # web session lifetime (720h / 86164s
 A2A_HUB_GH_BASE_URL=https://github.com     # override for tests / GitHub Enterprise
 A2A_HUB_GH_API_URL=https://api.github.com
 A2A_HUB_DEV_LOGIN=                         # 1 = DEV-only POST /api/auth/dev-login (simulated GitHub login, real sessions)
-A2A_HUB_HARNESS_URL=https://harness.notext.me  # card-creation flow linked from the agent page
+A2A_HUB_HARNESS_URL=https://notext.me       # card-creation button target on the agent page
 ```
 
 Real environment variables win over `.env` (godotenv).

@@ -80,8 +80,48 @@ func TestSearchContactsNoMatch(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Execute: %v", err)
 	}
-	if strings.TrimSpace(out) != "null" && strings.TrimSpace(out) != "[]" {
-		t.Errorf("want empty result, got %q", out)
+	// Empty-search fallback: other agents exist, so exactly one fallback
+	// contact is attached (owner directive 2026-12-07).
+	var contacts []struct {
+		Slug     string `json:"slug"`
+		Fallback bool   `json:"fallback"`
+		Note     string `json:"note"`
+	}
+	if err := json.Unmarshal([]byte(out), &contacts); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if len(contacts) != 1 {
+		t.Fatalf("want exactly 1 fallback contact, got %+v", contacts)
+	}
+	c := contacts[0]
+	if !c.Fallback || c.Note == "" || c.Slug == "" {
+		t.Errorf("unexpected fallback contact: %+v", c)
+	}
+}
+
+func TestSearchContactsOnlyCaller(t *testing.T) {
+	d, err := db.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	d.SetMaxOpenConns(1)
+	if err := d.Migrate(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { d.Close() })
+	a := &db.Agent{ID: db.NewUUID(), Slug: "lonely", Name: "Lonely", Status: "active"}
+	if err := d.RegisterAgent(a, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	e := &skills.Executor{DB: d}
+	// The caller is the only agent in the system → a genuinely empty
+	// result is allowed (and reported as such).
+	out, err := e.Execute(context.Background(), a.ID, "search_contacts", `{"query":"quantum-llama"}`)
+	if err != nil {
+		t.Fatalf("Execute: %v", err)
+	}
+	if s := strings.TrimSpace(out); s != "[]" && s != "null" {
+		t.Errorf("only-agent system must return empty, got %q", s)
 	}
 }
 
@@ -139,13 +179,28 @@ func TestNetworkingGolden(t *testing.T) {
 		t.Errorf("reasons: %+v", b.Reasons)
 	}
 
-	// From farmer's perspective: no overlaps → empty.
+	// From farmer's perspective: no overlaps → no positive-score bonds,
+	// but the empty-search fallback attaches one other agent (owner
+	// directive: never an empty result unless the caller is the only
+	// agent in the system).
 	out, err = e.Execute(context.Background(), agentIDOf(t, d, "farmer"), "networking", `{}`)
 	if err != nil {
 		t.Fatalf("Execute (farmer): %v", err)
 	}
-	if strings.TrimSpace(out) != "null" && strings.TrimSpace(out) != "[]" {
-		t.Errorf("farmer should have no bonds, got %q", out)
+	var fbonds []struct {
+		Slug     string   `json:"slug"`
+		Score    int      `json:"score"`
+		Fallback bool     `json:"fallback"`
+		Reasons  []string `json:"reasons"`
+	}
+	if err := json.Unmarshal([]byte(out), &fbonds); err != nil {
+		t.Fatalf("unmarshal fallback bonds: %v", err)
+	}
+	if len(fbonds) != 1 {
+		t.Fatalf("farmer should get exactly 1 fallback bond, got %+v", fbonds)
+	}
+	if fbonds[0].Slug == "farmer" || fbonds[0].Score != 0 || !fbonds[0].Fallback {
+		t.Errorf("fallback bond: %+v", fbonds[0])
 	}
 }
 

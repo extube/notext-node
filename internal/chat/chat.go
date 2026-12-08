@@ -42,10 +42,37 @@ type Options struct {
 	// Persist is called for every intermediate message (assistant tool
 	// calls and tool results) so callers can store the full turn.
 	Persist func(llm.Message) error
+	// Guardrails enables the topic guardrails of RunGuarded (off-topic
+	// messages are declined with a canned stub instead of an LLM call).
+	Guardrails bool
+	// Lang selects the guardrail stub language (the agent's primary
+	// language; uncovered languages fall back to English).
+	Lang string
 }
 
-// Run generates one reply. It returns the final assistant content.
+// Run generates one reply (no topic guardrails). It returns the final
+// assistant content.
 func (e *Engine) Run(ctx context.Context, o Options) (string, error) {
+	return e.runLLM(ctx, o)
+}
+
+// RunGuarded generates one reply under the topic guardrails. When the
+// current user message is off-topic, the LLM is not called at all: the
+// rejected exchange is answered with the canned polite stub, and
+// guarded=true tells the caller to persist it as an agent reply marked
+// "dangerous" (chat.DangerousMeta) so the guard persists in context and
+// the stub is displayed in the client's chat. Guarding is active when
+// o.Guardrails is set.
+func (e *Engine) RunGuarded(ctx context.Context, o Options) (reply string, guarded bool, err error) {
+	if o.Guardrails && IsOffTopic(lastUserMessage(o.History)) {
+		return GuardrailStub(o.Lang), true, nil
+	}
+	reply, err = e.runLLM(ctx, o)
+	return reply, false, err
+}
+
+// runLLM runs the tool-use loop against the LLM.
+func (e *Engine) runLLM(ctx context.Context, o Options) (string, error) {
 	msgs := make([]llm.Message, 0, len(o.History)+1)
 	msgs = append(msgs, llm.Message{Role: "system", Content: o.System})
 	msgs = append(msgs, TrimHistoryMessages(o.History, e.MaxCtxTokens)...)

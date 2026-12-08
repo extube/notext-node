@@ -40,6 +40,8 @@ func NewRouter(d *Deps) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /{$}", d.hubRoot) // mounted under /a2a/ (stripped)
 	mux.HandleFunc("GET /{slug}/.well-known/agent-card.json", d.tenantCard)
+	mux.HandleFunc("GET /{slug}/{$}", d.tenantPage) // the human-facing page
+	mux.HandleFunc("GET /{slug}", methodNotAllowed) // GET without slash: 405 (pre-page behavior)
 	mux.HandleFunc("POST /{slug}", d.handleRPC)
 	mux.HandleFunc("POST /{$}", d.handleRPCNoSlug)
 	return mux
@@ -207,4 +209,11 @@ func jsonRPCResult(w http.ResponseWriter, id json.RawMessage, result any) {
 // httpError writes a plain JSON HTTP error (used for routing failures).
 func httpError(w http.ResponseWriter, status int, msg string) {
 	writeJSON(w, status, map[string]any{"error": msg})
+}
+
+// methodNotAllowed answers 405 for GET on the JSON-RPC endpoint without
+// a trailing slash (preserves the pre-page behavior; A2A RPC is POST).
+func methodNotAllowed(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Allow", "POST")
+	http.Error(w, `{"error":"method not allowed (POST only)"}`, http.StatusMethodNotAllowed)
 }

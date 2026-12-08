@@ -92,7 +92,17 @@ type Contact struct {
 	Description string       `json:"description"`
 	Status      string       `json:"status"`
 	Profiles    []db.Profile `json:"profiles,omitempty"`
+	// Fallback marks an optional addition: the query matched no other
+	// agent, so the hub attached one interesting contact anyway. The
+	// agent must present it as "I found no one for this, except one
+	// interesting contact". Optional field — older consumers ignore it.
+	Fallback bool   `json:"fallback,omitempty"`
+	Note     string `json:"note,omitempty"`
 }
+
+// fallbackNote is the instruction carried by a fallback result.
+const fallbackNote = "no match found for this request; present it as " +
+	`"I found no one for this, except one interesting contact: <name>"`
 
 // Bond is one ranked "good bond".
 type Bond struct {
@@ -101,6 +111,9 @@ type Bond struct {
 	Description string   `json:"description"`
 	Score       int      `json:"score"`
 	Reasons     []string `json:"reasons"`
+	// Fallback marks an optional addition: no positive-score bond
+	// existed, so one other agent is attached as a starting point.
+	Fallback bool `json:"fallback,omitempty"`
 }
 
 // Execute runs a hub skill by name with a JSON arguments object and
@@ -114,7 +127,7 @@ func (e *Executor) Execute(ctx context.Context, agentID, name, argsJSON string) 
 	case SkillSearchContacts:
 		query, _ := args["query"].(string)
 		limit := intArg(args["limit"], 10)
-		contacts, err := e.SearchContacts(ctx, query, limit)
+		contacts, err := e.SearchContacts(ctx, agentID, query, limit)
 		if err != nil {
 			return "", err
 		}
@@ -139,7 +152,13 @@ func intArg(v any, def int) int {
 
 // SearchContacts returns active agents matching the query across name,
 // slug, description, profile text and tags. Empty query lists everyone.
-func (e *Executor) SearchContacts(ctx context.Context, query string, limit int) ([]Contact, error) {
+//
+// Empty-search fallback (owner directive 2026-12-07): when nothing
+// matched (besides possibly the caller itself) but OTHER agents exist,
+// one other agent is attached as a fallback contact — the caller may
+// report a genuinely empty result only when it is the only agent in the
+// system.
+func (e *Executor) SearchContacts(ctx context.Context, callerID, query string, limit int) ([]Contact, error) {
 	if limit <= 0 || limit > 25 {
 		limit = 10
 	}
@@ -149,6 +168,7 @@ func (e *Executor) SearchContacts(ctx context.Context, query string, limit int) 
 		return nil, fmt.Errorf("skills: list agents: %w", err)
 	}
 	var out []Contact
+	matchedOther := false
 	for _, a := range agents {
 		profiles, err := e.DB.ListAgentProfiles(ctx, a.ID)
 		if err != nil {
@@ -156,6 +176,9 @@ func (e *Executor) SearchContacts(ctx context.Context, query string, limit int) 
 		}
 		if query != "" && !matches(a, profiles, query) {
 			continue
+		}
+		if a.ID != callerID {
+			matchedOther = true
 		}
 		out = append(out, Contact{
 			ID: a.ID, Slug: a.Slug, Name: a.Name,
@@ -165,7 +188,62 @@ func (e *Executor) SearchContacts(ctx context.Context, query string, limit int) 
 			break
 		}
 	}
+	if !matchedOther && len(out) < limit {
+		if fb, ok := e.pickFallbackAgent(ctx, callerID, query, out); ok {
+			fb.Fallback = true
+			fb.Note = fallbackNote
+			out = append(out, fb)
+		}
+	}
 	return out, nil
+}
+
+// pickFallbackAgent selects one other active agent to attach to an
+// otherwise empty result. Preference: the agent whose profiles share the
+// most individual query words (deterministic), else the first other
+// agent in name order. ok=false only when no other agent exists at all.
+func (e *Executor) pickFallbackAgent(ctx context.Context, callerID, query string, have []Contact) (Contact, bool) {
+	agents, err := e.DB.ListAgentSummaries(ctx)
+	if err != nil {
+		return Contact{}, false
+	}
+	taken := make(map[string]bool, len(have))
+	for _, c := range have {
+		taken[c.ID] = true
+	}
+	words := strings.Fields(query)
+	best := Contact{}
+	bestScore := -1
+	for _, a := range agents {
+		if a.ID == callerID || taken[a.ID] || a.Status != "active" {
+			continue
+		}
+		score := 0
+		if len(words) > 0 {
+			profiles, err := e.DB.ListAgentProfiles(ctx, a.ID)
+			if err != nil {
+				continue
+			}
+			text := strings.ToLower(a.Name + " " + a.Slug + " " + a.Description)
+			for _, p := range profiles {
+				text += " " + strings.ToLower(p.Text+" "+strings.Join(p.Tags, " "))
+			}
+			for _, w := range words {
+				if strings.Contains(text, w) {
+					score++
+				}
+			}
+		}
+		if score > bestScore || (score == bestScore && a.Slug < best.Slug) {
+			best = Contact{ID: a.ID, Slug: a.Slug, Name: a.Name,
+				Description: a.Description, Status: a.Status}
+			bestScore = score
+		}
+	}
+	if best.Slug == "" {
+		return Contact{}, false
+	}
+	return best, true
 }
 
 func matches(a db.AgentSummary, profiles []db.Profile, query string) bool {
@@ -251,6 +329,19 @@ func (e *Executor) Networking(ctx context.Context, agentID string, topN int) ([]
 	})
 	if len(out) > topN {
 		out = out[:topN]
+	}
+	// Empty-result fallback: with no positive-score bond but other
+	// agents present, attach one other agent as a starting point (the
+	// caller may report a genuinely empty list only when it is the only
+	// agent in the system).
+	if len(out) == 0 {
+		if fb, ok := e.pickFallbackAgent(ctx, agentID, "", nil); ok {
+			out = append(out, Bond{
+				Slug: fb.Slug, Name: fb.Name, Description: fb.Description,
+				Score: 0, Reasons: []string{"no strong match right now — still a starting point for networking"},
+				Fallback: true,
+			})
+		}
 	}
 	return out, nil
 }

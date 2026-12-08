@@ -295,18 +295,109 @@ func (d *Deps) renewAgentToken(w http.ResponseWriter, r *http.Request) {
 
 // invalidateAgentToken handles DELETE /api/me/agents/{id}/token — the
 // agent cannot act until renewed. Idempotent. 204.
+//
+// Multi-token semantics: this revokes the agent's PRIMARY (legacy)
+// token; extra tokens created via /api/me/agents/{id}/tokens keep
+// working — revoke them individually there.
 func (d *Deps) invalidateAgentToken(w http.ResponseWriter, r *http.Request) {
 	agent := d.ownedAgent(w, r)
 	if agent == nil {
 		return
 	}
-	// A fixed sentinel that no real token's sha256 can equal.
-	if err := d.DB.UpdateAgentTokenHash(r.Context(), agent.ID, "invalidated"); err != nil {
+	if err := d.DB.InvalidatePrimaryToken(r.Context(), agent.ID); err != nil {
+		if err == db.ErrNotFound {
+			writeErr(w, http.StatusNotFound, "not_found", "no such agent")
+			return
+		}
 		slog.Error("api: token invalidate failed", slog.Any("err", err))
 		writeErr(w, http.StatusInternalServerError, "internal", "token invalidate failed")
 		return
 	}
 	slog.Info("api: agent token invalidated", slog.String("agent", agent.Slug))
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// --- multi-token CRUD (session surface) ---
+
+// tokenSummary is one listed token: id + creation date, no secrets.
+// primary marks the row mirroring the legacy agents.token_hash column
+// (the token the legacy renew/invalidate endpoints operate on).
+type tokenSummary struct {
+	ID        string `json:"id"`
+	CreatedAt string `json:"created_at"`
+	Primary   bool   `json:"primary,omitempty"`
+}
+
+// createAgentToken handles POST /api/me/agents/{id}/tokens — mint an
+// extra a2h_ token for the agent. The plaintext token is returned ONCE
+// (current convention); only its sha256 hash is stored.
+func (d *Deps) createAgentToken(w http.ResponseWriter, r *http.Request) {
+	agent := d.ownedAgent(w, r)
+	if agent == nil {
+		return
+	}
+	token, err := GenerateToken()
+	if err != nil {
+		slog.Error("api: token generation failed", slog.Any("err", err))
+		writeErr(w, http.StatusInternalServerError, "internal", "token generation failed")
+		return
+	}
+	row, err := d.DB.CreateAgentToken(r.Context(), agent.ID, HashToken(token))
+	if err != nil {
+		slog.Error("api: token create failed", slog.Any("err", err))
+		writeErr(w, http.StatusInternalServerError, "internal", "token creation failed")
+		return
+	}
+	// Never log the token or its hash — the agent slug only.
+	slog.Info("api: agent token created", slog.String("agent", agent.Slug))
+	writeJSON(w, http.StatusCreated, map[string]any{
+		"token":      token,
+		"id":         row.ID,
+		"created_at": row.CreatedAt.Format(time.RFC3339),
+	})
+}
+
+// listAgentTokens handles GET /api/me/agents/{id}/tokens — the agent's
+// active tokens (id + creation date). No secrets are returned.
+func (d *Deps) listAgentTokens(w http.ResponseWriter, r *http.Request) {
+	agent := d.ownedAgent(w, r)
+	if agent == nil {
+		return
+	}
+	rows, err := d.DB.ListAgentTokens(r.Context(), agent.ID)
+	if err != nil {
+		slog.Error("api: token list failed", slog.Any("err", err))
+		writeErr(w, http.StatusInternalServerError, "internal", "token listing failed")
+		return
+	}
+	out := make([]tokenSummary, 0, len(rows))
+	for _, t := range rows {
+		out = append(out, tokenSummary{
+			ID:        t.ID,
+			CreatedAt: t.CreatedAt.Format(time.RFC3339),
+			// primary marks the row mirroring the legacy primary hash.
+			Primary: t.TokenHash != "" && t.TokenHash == agent.TokenHash,
+		})
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"tokens": out})
+}
+
+// revokeAgentToken handles DELETE /api/me/agents/{id}/tokens/{token_id}
+// — revoke one token by id. Idempotent: revoking an already-revoked (or
+// unknown) token id is still 204. Revoked tokens fail immediately — the
+// a2h_ middleware resolves every request against the live token table,
+// so no cached session can honor a revoked token.
+func (d *Deps) revokeAgentToken(w http.ResponseWriter, r *http.Request) {
+	agent := d.ownedAgent(w, r)
+	if agent == nil {
+		return
+	}
+	if _, err := d.DB.RevokeAgentTokenByID(r.Context(), agent.ID, r.PathValue("token_id")); err != nil {
+		slog.Error("api: token revoke failed", slog.Any("err", err))
+		writeErr(w, http.StatusInternalServerError, "internal", "token revoke failed")
+		return
+	}
+	slog.Info("api: agent token revoked", slog.String("agent", agent.Slug))
 	w.WriteHeader(http.StatusNoContent)
 }
 

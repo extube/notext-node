@@ -278,13 +278,15 @@ func (d *Deps) hostedReply(ctx context.Context, agent *db.Agent, task *db.Task) 
 	}
 	history := historyFromTaskMessages(stored)
 
-	reply, err := d.Engine.Run(ctx, chat.Options{
+	reply, guarded, err := d.Engine.RunGuarded(ctx, chat.Options{
 		System:  system,
 		History: history,
 		Tools:   skills.Definitions(),
 		Exec: func(ctx context.Context, name, args string) (string, error) {
 			return d.Skills.Execute(ctx, agent.ID, name, args)
 		},
+		Guardrails: true,
+		Lang:       agent.PrimaryLanguage,
 	})
 	if err != nil {
 		slog.Error("a2a: hosted reply failed", slog.Any("err", err))
@@ -293,9 +295,16 @@ func (d *Deps) hostedReply(ctx context.Context, agent *db.Agent, task *db.Task) 
 	if strings.TrimSpace(reply) == "" {
 		return nil, &Error{Code: codeInternalError, Message: "model returned an empty reply"}
 	}
+	// A guardrail stub is persisted marked "dangerous" so the guard
+	// persists in the task history.
+	meta := ""
+	if guarded {
+		meta = chat.DangerousMeta
+	}
 	if err := d.DB.AppendTaskMessage(ctx, &db.TaskMessage{
 		TaskID: task.ID, Role: "agent",
-		Parts: db.JSONMarshal([]Part{{Kind: "text", Text: reply}}),
+		Parts:    db.JSONMarshal([]Part{{Kind: "text", Text: reply}}),
+		Metadata: meta,
 	}); err != nil {
 		slog.Error("a2a: reply persistence failed", slog.Any("err", err))
 		return nil, &Error{Code: codeInternalError, Message: "reply persistence failed"}
@@ -458,9 +467,23 @@ func (d *Deps) buildTaskResult(ctx context.Context, agent *db.Agent, task *db.Ta
 		if json.Unmarshal([]byte(m.Parts), &parts) != nil {
 			continue
 		}
-		result.History = append(result.History, Message{Role: m.Role, Parts: parts})
+		result.History = append(result.History, Message{Role: m.Role, Parts: parts, Metadata: parseMeta(m.Metadata)})
 	}
 	return result, nil
+}
+
+// parseMeta decodes a stored message metadata JSON object (nil when
+// empty or invalid). Additive passthrough — e.g. {"dangerous":true} on
+// guardrail stubs; older clients ignore message metadata.
+func parseMeta(s string) map[string]any {
+	if s == "" {
+		return nil
+	}
+	var m map[string]any
+	if json.Unmarshal([]byte(s), &m) != nil {
+		return nil
+	}
+	return m
 }
 
 // tasksGet implements tasks/get: task + history (historyLength respected).
@@ -507,7 +530,7 @@ func (d *Deps) tasksGet(ctx context.Context, agent *db.Agent, params json.RawMes
 			if json.Unmarshal([]byte(m.Parts), &parts) != nil {
 				continue
 			}
-			result.History = append(result.History, Message{Role: m.Role, Parts: parts})
+			result.History = append(result.History, Message{Role: m.Role, Parts: parts, Metadata: parseMeta(m.Metadata)})
 		}
 	case p.HistoryLength > 0:
 		start := len(msgs) - p.HistoryLength
@@ -519,7 +542,7 @@ func (d *Deps) tasksGet(ctx context.Context, agent *db.Agent, params json.RawMes
 			if json.Unmarshal([]byte(m.Parts), &parts) != nil {
 				continue
 			}
-			result.History = append(result.History, Message{Role: m.Role, Parts: parts})
+			result.History = append(result.History, Message{Role: m.Role, Parts: parts, Metadata: parseMeta(m.Metadata)})
 		}
 	}
 	return result, nil

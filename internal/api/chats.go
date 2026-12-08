@@ -133,14 +133,16 @@ func (d *Deps) postChat(w http.ResponseWriter, r *http.Request) {
 		return err
 	}
 
-	reply, err := d.Engine.Run(r.Context(), chat.Options{
+	reply, guarded, err := d.Engine.RunGuarded(r.Context(), chat.Options{
 		System:  system,
 		History: history,
 		Tools:   skills.Definitions(),
 		Exec: func(ctx context.Context, name, args string) (string, error) {
 			return d.Skills.Execute(ctx, agent.ID, name, args)
 		},
-		Persist: toolPersist,
+		Persist:    toolPersist,
+		Guardrails: true,
+		Lang:       agent.PrimaryLanguage,
 	})
 	if err != nil {
 		slog.Error("api: chat engine failed", slog.Any("err", err))
@@ -153,8 +155,14 @@ func (d *Deps) postChat(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Intermediate tool turns were persisted via the callback; the final
-	// reply is stored here.
-	if _, err := d.DB.AppendConversationMessage(r.Context(), conv.ID, "agent", reply, ""); err != nil {
+	// reply is stored here. A guardrail stub is stored marked "dangerous"
+	// so the guard persists in the message history; the client displays
+	// it as the agent's reply like any other.
+	metadata := ""
+	if guarded {
+		metadata = chat.DangerousMeta
+	}
+	if _, err := d.DB.AppendConversationMessage(r.Context(), conv.ID, "agent", reply, metadata); err != nil {
 		slog.Error("api: persist reply failed", slog.Any("err", err))
 		writeErr(w, http.StatusInternalServerError, "internal", "reply persistence failed")
 		return

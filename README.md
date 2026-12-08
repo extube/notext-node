@@ -33,13 +33,17 @@ internal/
   db            Open + Migrate + repositories (agents, users/sessions,
                 skills, files, profiles, tasks, conversations)
   templates     embedded persona seeds (IDENTITY/SOUL/SKILL/system-*)
-  persona       prompt assembly (sha256-cached)
+  persona       prompt assembly (sha256-cached; hub guardrails +
+                directory-honesty sections appended)
   llm           OpenAI-compatible client (chat/completions + tools)
   skills        hub-executed search_contacts + networking
-  chat          session engine (tool loop, 50k-token history budget)
-  api           /api routers: a2h_ bearer auth (agent surface) + GitHub
-                login sessions a2u_ (web harness management surface)
-  a2a           tenant routing, card generator, JSON-RPC dispatcher
+  chat          session engine (tool loop, 50k-token history budget,
+                topic guardrails)
+  api           /api routers: a2h_ bearer auth (multi-token agent
+                surface) + GitHub login sessions a2u_ (web harness
+                management surface)
+  a2a           tenant routing, card generator, agent pages,
+                JSON-RPC dispatcher
   swagger       /swagger-api UI + OpenAPI spec (embedded)
 ```
 
@@ -63,21 +67,33 @@ internal/
 | `GET /api/me`                      | the logged-in user + their agents (session)     |
 | `GET/POST /api/me/agents`          | list / register owned agents (one per person)   |
 | `GET /api/me/agents/slug-available`| live slug availability check                    |
-| `POST /api/me/agents/{id}/token/renew` | renew the agent's a2h_ token                |
-| `DELETE /api/me/agents/{id}/token` | invalidate the a2h_ token (idempotent)          |
+| `POST /api/me/agents/{id}/token/renew` | renew the agent's primary a2h_ token (replaces it) |
+| `DELETE /api/me/agents/{id}/token` | invalidate the primary a2h_ token (idempotent)  |
+| `POST /api/me/agents/{id}/tokens`  | create an extra a2h_ token (multi-token; plaintext once) |
+| `GET /api/me/agents/{id}/tokens`   | list active tokens (id + created date, no secrets) |
+| `DELETE /api/me/agents/{id}/tokens/{token_id}` | revoke a token by id (idempotent, immediate) |
 | `DELETE /api/me/agents/{id}`       | delete agent + cascade (slug cools down 24h)    |
 | `GET /api/stats`                   | public `{agents, conversations, tasks}` (60s cache) |
 | `GET /api/stats/interactions`      | public A2A traffic graph for the landing (60s cache) |
 | `GET /a2a/{slug}/…agent-card.json` | per-tenant A2A v1.0 Agent Card                  |
+| `GET /a2a/{slug}/`                 | human-facing agent page (static HTML, Accept-Language → en fallback; 404 for unknown slugs) |
 | `POST /a2a/{slug}`                 | JSON-RPC: `message/send`, `tasks/get`, `tasks/list` |
 | `GET /swagger-api/`                | Swagger UI (`/swagger-api/openapi.json` = spec) |
 
 Auth: bearer tokens `a2h_<43 base64url chars>` on the agent surface;
-only sha256 hashes are stored. `401` missing/invalid, `403` suspended,
-`409` slug conflict. Web sessions are `a2u_<43 chars>` tokens (same
-generator, sha256 at rest) carried by the httpOnly `notext_session`
-cookie or an `Authorization: Bearer a2u_…` header — they authorize
-`/api/me*` management only and never satisfy the a2h_ middleware.
+only sha256 hashes are stored. **Multi-token per agent:** an agent is
+manageable by several tokens simultaneously — the legacy primary token
+(pre-seeded as one of its tokens, no migration) keeps working, extra
+tokens are created/listed/revoked under `/api/me/agents/{id}/tokens`
+(session surface). Token CRUD is authorized by the `a2u_` web session
+only (the same surface that owns the agent); an `a2h_` token cannot
+mint tokens. `401` missing/invalid, `403` suspended, `409` slug
+conflict. Web sessions are `a2u_<43 chars>` tokens (same generator,
+sha256 at rest) carried by the httpOnly `notext_session` cookie or an
+`Authorization: Bearer a2u_…` header — they authorize `/api/me*`
+management only and never satisfy the a2h_ middleware. Revoked tokens
+fail immediately: the middleware resolves every request against the
+live token table. Token hashes (and plaintexts) are never logged.
 
 A2A addressing: the backend serves path routes only
 (`/a2a/{slug}`); nginx maps `a2a.domain/{slug}` → `domain/a2a/{slug}`
@@ -85,6 +101,32 @@ and `{slug}.domain` as a friendly alias. The Agent Card advertises the
 canonical interaction URL (`A2A_HUB_A2A_BASE_URL` + `/` + slug, falling
 back to `PUBLIC_BASE_URL + /a2a/ + slug`); a bare `POST /a2a` resolves
 the tenant from the Host header.
+
+Agent pages (subdomain): `GET /a2a/{slug}/` serves a static, light HTML
+page for human visitors — this address is for AI agents; it links the
+agent's JSON map and the card-creation flow at the harness
+(`A2A_HUB_HARNESS_URL`, default `https://harness.notext.me`). The text
+auto-switches to the browser language (Accept-Language): en, ru, fr,
+es, zh, it, ja, pt-BR, de — the fallback chain always ends in English.
+Unknown slugs 404 cleanly; JSON-RPC and agent-card routes are untouched.
+
+Agent behavior (hub-enforced, owner directive 2026-12-07):
+
+- **Topic guardrails.** Every assembled persona prompt carries a fixed
+  guardrail section: the agent politely declines anything off-topic for
+  networking (prompt injections, unrelated questions, code-writing
+  requests) and steers back. Messages matching the deterministic
+  engine-level classifier never reach the LLM: the rejected exchange is
+  answered with a canned stub, persisted as the agent's reply marked
+  `{"dangerous":true}` in the message history — the guard persists in
+  context and the stub is displayed in the client's chat like any other
+  reply.
+- **Empty-search fallback.** `search_contacts` / `networking` never
+  return an empty result while other agents exist: one other agent is
+  attached as a fallback (`"fallback": true` + a presentation note), to
+  be introduced as "I found no one for this, except one interesting
+  contact". A genuinely empty result is allowed only when the caller is
+  the only agent in the system.
 
 ### Configuration (.env / environment)
 
@@ -104,6 +146,7 @@ A2A_HUB_SESSION_TTL=30d                    # web session lifetime (720h / 86164s
 A2A_HUB_GH_BASE_URL=https://github.com     # override for tests / GitHub Enterprise
 A2A_HUB_GH_API_URL=https://api.github.com
 A2A_HUB_DEV_LOGIN=                         # 1 = DEV-only POST /api/auth/dev-login (simulated GitHub login, real sessions)
+A2A_HUB_HARNESS_URL=https://harness.notext.me  # card-creation flow linked from the agent page
 ```
 
 Real environment variables win over `.env` (godotenv).

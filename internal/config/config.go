@@ -66,6 +66,10 @@ type Config struct {
 	// simulated GitHub auth of local development. Stage/prod hubs never
 	// set it (the endpoint answers 403 forbidden).
 	DevLogin bool
+	// HarnessURL is the client SPA base where a person can create their
+	// own agent card (A2A_HUB_HARNESS_URL, default
+	// "https://harness.notext.me"). Linked from the agent subdomain page.
+	HarnessURL string
 }
 
 // Load reads configuration: it first loads .env (walking up from the
@@ -91,6 +95,7 @@ func Load() (*Config, error) {
 		GHAPIURL:       strings.TrimRight(envOr("A2A_HUB_GH_API_URL", "https://api.github.com"), "/"),
 		PublicURLBase:  strings.TrimRight(envOr("A2A_HUB_PUBLIC_URL", ""), "/"),
 		DevLogin:       envBoolOr("A2A_HUB_DEV_LOGIN", false),
+		HarnessURL:     strings.TrimRight(envOr("A2A_HUB_HARNESS_URL", "https://harness.notext.me"), "/"),
 	}
 	ttl, err := parseTTL(envOr("A2A_HUB_SESSION_TTL", "30d"))
 	if err != nil {

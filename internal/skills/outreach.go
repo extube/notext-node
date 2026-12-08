@@ -33,6 +33,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	"a2ahub/internal/db"
@@ -82,6 +83,47 @@ type CallContext struct {
 
 	contactCalls int
 	contacted    map[string]bool
+
+	// mu guards the budget counters — the engine executes a round's tool
+	// calls CONCURRENTLY (chat.execTools), so the reserve/commit path is
+	// thread-safe; the sequential-flow semantics are unchanged.
+	mu sync.Mutex
+}
+
+// reserveContact atomically checks the per-run outreach budgets and
+// reserves one call slot + target. The returned release function ROLLS
+// the reservation back — executeContactAgent calls it when the send
+// fails, so (as before) a failed call never consumes the budget. In a
+// sequential flow this is exactly the old check-then-increment.
+func (cc *CallContext) reserveContact(ctx context.Context, db *db.DB, target string) (release func(), err error) {
+	cc.mu.Lock()
+	defer cc.mu.Unlock()
+	if cc.contactCalls >= MaxContactCallsPerRun {
+		return nil, fmt.Errorf("contact_agent call budget for this turn is exhausted (%d calls)", MaxContactCallsPerRun)
+	}
+	if !cc.contacted[target] && len(cc.contacted) >= MaxContactTargetsPerRun {
+		return nil, fmt.Errorf("too many distinct agents contacted in one turn (max %d)", MaxContactTargetsPerRun)
+	}
+	if cc.ContextID != "" {
+		n, err := db.CountContactTasks(ctx, cc.AgentID, cc.ContextID)
+		if err != nil {
+			return nil, fmt.Errorf("budget check failed")
+		}
+		if n >= MaxContactTasksPerConversation {
+			return nil, fmt.Errorf("contact_agent conversation budget exhausted (%d exchanges in this conversation)", MaxContactTasksPerConversation)
+		}
+	}
+	wasNew := !cc.contacted[target]
+	cc.contactCalls++
+	cc.contacted[target] = true
+	return func() {
+		cc.mu.Lock()
+		defer cc.mu.Unlock()
+		cc.contactCalls--
+		if wasNew {
+			delete(cc.contacted, target)
+		}
+	}, nil
 }
 
 // NewCallContext builds the call state of one reply generation.
@@ -143,21 +185,13 @@ func (e *Executor) executeContactAgent(ctx context.Context, cc *CallContext, raw
 		return "", fmt.Errorf("you cannot contact yourself")
 	}
 	// Budgets: per-run total, per-run distinct targets, and the
-	// per-conversation cap on persisted contact tasks.
-	if cc.contactCalls >= MaxContactCallsPerRun {
-		return "", fmt.Errorf("contact_agent call budget for this turn is exhausted (%d calls)", MaxContactCallsPerRun)
-	}
-	if !cc.contacted[args.Agent] && len(cc.contacted) >= MaxContactTargetsPerRun {
-		return "", fmt.Errorf("too many distinct agents contacted in one turn (max %d)", MaxContactTargetsPerRun)
-	}
-	if cc.ContextID != "" {
-		n, err := e.DB.CountContactTasks(ctx, cc.AgentID, cc.ContextID)
-		if err != nil {
-			return "", fmt.Errorf("budget check failed")
-		}
-		if n >= MaxContactTasksPerConversation {
-			return "", fmt.Errorf("contact_agent conversation budget exhausted (%d exchanges in this conversation)", MaxContactTasksPerConversation)
-		}
+	// per-conversation cap on persisted contact tasks — reserved
+	// atomically (the engine executes tool calls concurrently); a failed
+	// send rolls the reservation back, so a failed call never consumes
+	// the budget (the sequential semantics are unchanged).
+	release, err := cc.reserveContact(ctx, e.DB, args.Agent)
+	if err != nil {
+		return "", err
 	}
 
 	// Per-task timeout: the synchronous wait is bounded.
@@ -165,10 +199,9 @@ func (e *Executor) executeContactAgent(ctx context.Context, cc *CallContext, raw
 	defer cancel()
 	reply, taskID, err := e.Sender.SendMessage(dctx, cc, args.Agent, args.Text, args.TaskID)
 	if err != nil {
+		release()
 		return "", fmt.Errorf("contact_agent: %s", err.Error())
 	}
-	cc.contactCalls++
-	cc.contacted[args.Agent] = true
 
 	out, err := json.Marshal(map[string]any{
 		"task_id": taskID,

@@ -30,8 +30,12 @@ type Config struct {
 	// header is omitted when empty.
 	LLMAPIKey string
 	// MaxCtxTokens is the token budget for chat history sent to the LLM
-	// (A2A_HUB_MAX_CTX_TOKENS, default 50000; ~4 chars per token).
+	// (A2A_HUB_MAX_CTX_TOKENS, default 50000; cyrillic-aware estimate).
 	MaxCtxTokens int
+	// LLMMaxTokens caps one LLM reply (A2A_HUB_LLM_MAX_TOKENS; 0 =
+	// uncapped). When > 0 the engine sends max_tokens on every
+	// chat/completions call — bounded generation time.
+	LLMMaxTokens int
 	// PublicBaseURL is the externally reachable base URL of the service,
 	// used in Agent Card URLs (PUBLIC_BASE_URL). When empty,
 	// "http://<host:addr-host>:<port>" is derived from Addr.
@@ -87,6 +91,7 @@ func Load() (*Config, error) {
 		LLMModel:       envOr("A2A_HUB_LLM_MODEL", "qwen-agent"),
 		LLMAPIKey:      envOr("A2A_HUB_LLM_API_KEY", ""),
 		MaxCtxTokens:   envIntOr("A2A_HUB_MAX_CTX_TOKENS", 50000),
+		LLMMaxTokens:   envIntOr("A2A_HUB_LLM_MAX_TOKENS", 0),
 		PublicBaseURL:  strings.TrimRight(envOr("PUBLIC_BASE_URL", ""), "/"),
 		A2ABaseURL:     strings.TrimRight(envOr("A2A_HUB_A2A_BASE_URL", ""), "/"),
 		GHClientID:     envOr("A2A_HUB_GH_CLIENT_ID", ""),
@@ -107,6 +112,9 @@ func Load() (*Config, error) {
 	}
 	if cfg.MaxCtxTokens <= 0 {
 		return nil, fmt.Errorf("config: A2A_HUB_MAX_CTX_TOKENS must be positive, got %d", cfg.MaxCtxTokens)
+	}
+	if cfg.LLMMaxTokens < 0 {
+		return nil, fmt.Errorf("config: A2A_HUB_LLM_MAX_TOKENS must not be negative, got %d", cfg.LLMMaxTokens)
 	}
 	return cfg, nil
 }

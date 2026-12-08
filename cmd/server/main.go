@@ -61,7 +61,12 @@ func main() {
 	llmClient := llm.NewClient(cfg.LLMURL, cfg.LLMModel, cfg.LLMAPIKey)
 	executor := &skills.Executor{DB: database}
 	assembler := persona.NewAssembler(database)
-	engine := &chat.Engine{LLM: llmClient, Skills: executor, MaxCtxTokens: cfg.MaxCtxTokens}
+	engine := &chat.Engine{
+		LLM:          llmClient,
+		Skills:       executor,
+		MaxCtxTokens: cfg.MaxCtxTokens,
+		MaxTokens:    cfg.LLMMaxTokens,
+	}
 	a2aDeps := &a2a.Deps{
 		Cfg:     cfg,
 		DB:      database,

@@ -144,18 +144,49 @@ func HubSkillSeeds() []db.AgentSkill {
 
 // Contact is one directory hit.
 type Contact struct {
-	ID          string       `json:"id"`
-	Slug        string       `json:"slug"`
-	Name        string       `json:"name"`
-	Description string       `json:"description"`
-	Status      string       `json:"status"`
-	Profiles    []db.Profile `json:"profiles,omitempty"`
+	ID          string         `json:"id"`
+	Slug        string         `json:"slug"`
+	Name        string         `json:"name"`
+	Description string         `json:"description"`
+	Status      string         `json:"status"`
+	Profiles    []ProfileBrief `json:"profiles,omitempty"`
 	// Fallback marks an optional addition: the query matched no other
 	// agent, so the hub attached one interesting contact anyway. The
 	// agent must present it as "I found no one for this, except one
 	// interesting contact". Optional field — older consumers ignore it.
 	Fallback bool   `json:"fallback,omitempty"`
 	Note     string `json:"note,omitempty"`
+}
+
+// ProfileBrief is the TRIMMED profile a contact hit carries: kind, the
+// first profileBriefRunes runes of text and the tags. The full profile
+// stays in the DB / REST surface — the tool result only feeds the LLM,
+// and full profile texts of up to 10 hits inflated every subsequent
+// prompt round (input tokens → latency + cost, per round).
+type ProfileBrief struct {
+	Kind string   `json:"kind"`
+	Text string   `json:"text"`
+	Tags []string `json:"tags,omitempty"`
+}
+
+// profileBriefRunes caps one profile's text inside a contact hit.
+const profileBriefRunes = 200
+
+// briefProfiles trims the DB profiles down to the ProfileBrief shape.
+func briefProfiles(profiles []db.Profile) []ProfileBrief {
+	if len(profiles) == 0 {
+		return nil
+	}
+	out := make([]ProfileBrief, 0, len(profiles))
+	for _, p := range profiles {
+		text := p.Text
+		runes := []rune(text)
+		if len(runes) > profileBriefRunes {
+			text = strings.TrimSpace(string(runes[:profileBriefRunes])) + "…"
+		}
+		out = append(out, ProfileBrief{Kind: p.Kind, Text: text, Tags: p.Tags})
+	}
+	return out
 }
 
 // fallbackNote is the instruction carried by a fallback result.
@@ -249,7 +280,7 @@ func (e *Executor) SearchContacts(ctx context.Context, callerID, query string, l
 		}
 		out = append(out, Contact{
 			ID: a.ID, Slug: a.Slug, Name: a.Name,
-			Description: a.Description, Status: a.Status, Profiles: profiles,
+			Description: a.Description, Status: a.Status, Profiles: briefProfiles(profiles),
 		})
 		if len(out) >= limit {
 			break

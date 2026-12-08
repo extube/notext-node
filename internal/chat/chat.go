@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 
 	"a2ahub/internal/db"
 	"a2ahub/internal/llm"
@@ -24,6 +25,10 @@ type Engine struct {
 	LLM          *llm.Client
 	Skills       *skills.Executor
 	MaxCtxTokens int
+	// MaxTokens caps one LLM completion (max_tokens on every
+	// chat/completions call); 0 = the provider default. Wired from the
+	// LLMMaxTokens config (A2A_HUB_LLM_MAX_TOKENS).
+	MaxTokens int
 }
 
 // ToolExecutor executes one hub tool call.
@@ -78,7 +83,7 @@ func (e *Engine) runLLM(ctx context.Context, o Options) (string, error) {
 	msgs = append(msgs, TrimHistoryMessages(o.History, e.MaxCtxTokens)...)
 
 	for round := 0; ; round++ {
-		req := llm.ChatRequest{Model: "", Messages: msgs}
+		req := llm.ChatRequest{Model: "", Messages: msgs, MaxTokens: e.MaxTokens}
 		if o.Tools != nil && round < maxToolRounds {
 			req.Tools = o.Tools
 		}
@@ -96,9 +101,9 @@ func (e *Engine) runLLM(ctx context.Context, o Options) (string, error) {
 				return "", fmt.Errorf("chat: persist tool call: %w", err)
 			}
 		}
-		for _, tc := range reply.ToolCalls {
-			result := e.execTool(ctx, o.Exec, tc)
-			toolMsg := llm.Message{Role: "tool", ToolCallID: tc.ID, Content: result}
+		results := e.ExecTools(ctx, o.Exec, reply.ToolCalls)
+		for i, tc := range reply.ToolCalls {
+			toolMsg := llm.Message{Role: "tool", ToolCallID: tc.ID, Content: results[i]}
 			msgs = append(msgs, toolMsg)
 			if o.Persist != nil {
 				if err := o.Persist(toolMsg); err != nil {
@@ -124,6 +129,26 @@ func (e *Engine) execTool(ctx context.Context, exec ToolExecutor, tc llm.ToolCal
 		return string(b)
 	}
 	return result
+}
+
+// ExecTools executes one round's tool calls CONCURRENTLY, preserving the
+// call order of the results (results[i] = the result of tcs[i]). Most
+// rounds carry a single call (one goroutine, negligible overhead); when
+// the model batches several lookups, they run side by side instead of
+// serially. Skill-side shared state (the outreach budget in
+// skills.CallContext) is thread-safe — semantics are unchanged.
+func (e *Engine) ExecTools(ctx context.Context, exec ToolExecutor, tcs []llm.ToolCall) []string {
+	results := make([]string, len(tcs))
+	var wg sync.WaitGroup
+	for i, tc := range tcs {
+		wg.Add(1)
+		go func(i int, tc llm.ToolCall) {
+			defer wg.Done()
+			results[i] = e.execTool(ctx, exec, tc)
+		}(i, tc)
+	}
+	wg.Wait()
+	return results
 }
 
 // StreamHandler receives the events of a streaming run. Both fields
@@ -183,7 +208,7 @@ func (e *Engine) runLLMStream(ctx context.Context, o Options, h StreamHandler) (
 	msgs = append(msgs, TrimHistoryMessages(o.History, e.MaxCtxTokens)...)
 
 	for round := 0; ; round++ {
-		req := llm.ChatRequest{Model: "", Messages: msgs}
+		req := llm.ChatRequest{Model: "", Messages: msgs, MaxTokens: e.MaxTokens}
 		if o.Tools != nil && round < maxToolRounds {
 			req.Tools = o.Tools
 		}
@@ -203,8 +228,10 @@ func (e *Engine) runLLMStream(ctx context.Context, o Options, h StreamHandler) (
 		}
 		for _, tc := range reply.ToolCalls {
 			h.emitPhase(tc.Function.Name)
-			result := e.execTool(ctx, o.Exec, tc)
-			toolMsg := llm.Message{Role: "tool", ToolCallID: tc.ID, Content: result}
+		}
+		results := e.ExecTools(ctx, o.Exec, reply.ToolCalls)
+		for i, tc := range reply.ToolCalls {
+			toolMsg := llm.Message{Role: "tool", ToolCallID: tc.ID, Content: results[i]}
 			msgs = append(msgs, toolMsg)
 			if o.Persist != nil {
 				if err := o.Persist(toolMsg); err != nil {

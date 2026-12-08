@@ -78,6 +78,9 @@ type ChatRequest struct {
 	Model    string    `json:"model"`
 	Messages []Message `json:"messages"`
 	Tools    []Tool    `json:"tools,omitempty"`
+	// MaxTokens caps the completion length (max_tokens); 0/omitted = the
+	// provider default. The engine sets it from the LLMMaxTokens config.
+	MaxTokens int `json:"max_tokens,omitempty"`
 	// Stream switches the request to the SSE streaming variant
 	// (stream: true). Only ChatStream sets it; Chat always sends a
 	// non-streaming request (omitempty keeps the field off the wire).
@@ -206,6 +209,7 @@ func (c *Client) ChatStream(ctx context.Context, req ChatRequest, onDelta func(s
 	var content strings.Builder
 	var calls []ToolCall
 	finish := ""
+	var ttft time.Duration // first-token latency (request → first content delta)
 	for dec.Scan() {
 		line := dec.Text()
 		if !strings.HasPrefix(line, "data:") {
@@ -234,6 +238,9 @@ func (c *Client) ChatStream(ctx context.Context, req ChatRequest, onDelta func(s
 		}
 		for _, delta := range frame.Choices {
 			if delta.Delta.Content != "" {
+				if ttft == 0 {
+					ttft = time.Since(start)
+				}
 				content.WriteString(delta.Delta.Content)
 				if onDelta != nil {
 					onDelta(delta.Delta.Content)
@@ -265,6 +272,11 @@ func (c *Client) ChatStream(ctx context.Context, req ChatRequest, onDelta func(s
 		slog.String("model", req.Model),
 		slog.String("finish", finish),
 		slog.Int("tool_calls", len(msg.ToolCalls)),
+		// First-token latency: separates the relay/network + prompt
+		// processing time (TTFT) from the generation time (total − ttft)
+		// — the number that decides whether the endpoint/model choice is
+		// the bottleneck.
+		slog.Duration("ttft", ttft),
 		slog.Duration("latency", time.Since(start)),
 	)
 	return msg, nil

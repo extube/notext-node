@@ -4,26 +4,67 @@ import (
 	"a2ahub/internal/llm"
 )
 
-// charsPerToken is the ~4-chars-per-token estimate — no tokenizer
-// dependency.
-const charsPerToken = 4
+// Package-wide token estimate constants. Latin/digits-heavy text runs
+// ~4 chars per token; Cyrillic runs ~2.5 chars per token in GLM-family
+// tokenizers — using the latin constant on Russian chat UNDERCOUNTED
+// real tokens ~2x (the "50k budget" shipped ~100k real tokens). The
+// estimator is per-message script-aware: ≥30% Cyrillic runes → the
+// cyrillic constant.
+const (
+	// charsPerToken is the ~4-chars-per-token estimate — no tokenizer
+	// dependency (latin/digits-heavy text).
+	charsPerToken = 4
+	// cyrNum / cyrDen express 2.5 chars per token in integer math:
+	// tokens = ceil(runes * cyrNum / cyrDen).
+	cyrNum = 2
+	cyrDen = 5
+	// cyrillicShareNum / ShareDen is the heavy-Cyrillic threshold: the
+	// message counts as Cyrillic when ≥ 30% of its runes are Cyrillic
+	// (cyrillicRunes*10 ≥ totalRunes*3).
+	cyrillicShareNum = 3
+	cyrillicShareDen = 10
+)
 
 // msgOverhead approximates the per-message protocol overhead.
 const msgOverhead = 8
 
-// TokenEstimate approximates the token count of s (~4 chars per token).
+// isCyrillicHeavy reports whether s is mostly Cyrillic (the share of
+// Cyrillic runes is at least ~30%).
+func isCyrillicHeavy(s string) bool {
+	total := 0
+	cyr := 0
+	for _, r := range s {
+		total++
+		if (r >= 0x0400 && r <= 0x04FF) || (r >= 0x2DE0 && r <= 0x2DFF) || (r >= 0xA640 && r <= 0xA69F) {
+			cyr++
+		}
+	}
+	return total > 0 && cyr*cyrillicShareDen >= total*cyrillicShareNum
+}
+
+// TokenEstimate approximates the token count of s (script-aware: the
+// ~4-chars-per-token latin estimate, ~2.5 for Cyrillic-heavy text).
 func TokenEstimate(s string) int {
 	n := len([]rune(s))
 	if n == 0 {
 		return 0
 	}
+	if isCyrillicHeavy(s) {
+		return (n*cyrNum + cyrDen - 1) / cyrDen
+	}
 	return (n + charsPerToken - 1) / charsPerToken
 }
 
 // TruncateForBudget truncates s to at most budgetTokens tokens, keeping
-// the most recent (suffix) part of the text.
+// the most recent (suffix) part of the text (the same script-aware
+// estimate as TokenEstimate).
 func TruncateForBudget(s string, budgetTokens int) string {
-	maxRunes := budgetTokens * charsPerToken
+	var maxRunes int
+	if isCyrillicHeavy(s) {
+		maxRunes = budgetTokens * cyrDen / cyrNum
+	} else {
+		maxRunes = budgetTokens * charsPerToken
+	}
 	r := []rune(s)
 	if len(r) <= maxRunes {
 		return s

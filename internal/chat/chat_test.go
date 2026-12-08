@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"testing"
+	"time"
 
 	"a2ahub/internal/chat"
 	"a2ahub/internal/llm"
@@ -50,6 +51,72 @@ func TestTrimHistoryTruncatesSingleOversizedMessage(t *testing.T) {
 	}
 	if n := len([]rune(got[0].Content)); n > 50*4+16 {
 		t.Errorf("content not truncated: %d runes", n)
+	}
+}
+
+func TestTokenEstimateScriptAware(t *testing.T) {
+	// Latin text: ~4 chars per token.
+	if got := chat.TokenEstimate("abcdefgh"); got != 2 {
+		t.Errorf("latin estimate = %d, want 2", got)
+	}
+	// Cyrillic text: ~2.5 chars per token (the latin constant
+	// undercounted Russian prompts ~2x).
+	ru := "Съешь же ещё этих мягких французских булок, да выпей чаю"
+	if got := chat.TokenEstimate(ru); got != (len([]rune(ru))*2+4)/5 {
+		t.Errorf("cyrillic estimate = %d, want ceil(runes*2/5)", got)
+	}
+	// A mostly-latin message with a little Cyrillic stays on the latin
+	// constant (the ~30% share threshold).
+	mixed := "deploy the релиз please"
+	if got, want := chat.TokenEstimate(mixed), (len([]rune(mixed))+3)/4; got != want {
+		t.Errorf("mixed estimate = %d, want %d", got, want)
+	}
+}
+
+func TestExecToolsPreservesOrderAndRunsConcurrently(t *testing.T) {
+	// Three calls, each blocked until ALL three started: serial execution
+	// would never reach the barrier (and the test would time out) — the
+	// result order must still match the call order.
+	engine := &chat.Engine{}
+	started := make(chan struct{}, 3)
+	barrier := make(chan struct{})
+	tcs := []llm.ToolCall{
+		{ID: "c1", Type: "function", Function: llm.Function{Name: "a", Arguments: "{}"}},
+		{ID: "c2", Type: "function", Function: llm.Function{Name: "b", Arguments: "{}"}},
+		{ID: "c3", Type: "function", Function: llm.Function{Name: "c", Arguments: "{}"}},
+	}
+	type out struct {
+		results []string
+	}
+	done := make(chan out, 1)
+	go func() {
+		results := engine.ExecTools(context.Background(), func(ctx context.Context, name, args string) (string, error) {
+			started <- struct{}{}
+			<-barrier
+			return "result-of-" + name, nil
+		}, tcs)
+		done <- out{results: results}
+	}()
+	// Wait until all three calls are in flight (concurrency proof), then
+	// release the barrier.
+	for i := 0; i < 3; i++ {
+		select {
+		case <-started:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("only %d of 3 calls started — execution is serial", i)
+		}
+	}
+	close(barrier)
+	select {
+	case got := <-done:
+		want := []string{"result-of-a", "result-of-b", "result-of-c"}
+		for i, r := range got.results {
+			if r != want[i] {
+				t.Errorf("results[%d] = %q, want %q", i, r, want[i])
+			}
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("ExecTools did not finish after the barrier released")
 	}
 }
 

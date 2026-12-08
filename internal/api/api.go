@@ -31,6 +31,11 @@ type Deps struct {
 	// authLimiter rate-limits /api/auth/* per client IP (per-instance:
 	// one hub does not consume another hub's budget).
 	authLimiter *limiter
+
+	// StreamHeartbeat overrides the SSE heartbeat cadence of the
+	// streaming chat endpoint (pass 4; zero → the ~15s default — set by
+	// tests to observe heartbeats quickly).
+	StreamHeartbeat time.Duration
 }
 
 // NewRouter returns the /api mux. Public routes (registration, directory,
@@ -87,6 +92,7 @@ func NewRouter(d *Deps) http.Handler {
 	mux.Handle("GET /api/me/agents/{id}/tokens", session(d.listAgentTokens))
 	mux.Handle("DELETE /api/me/agents/{id}/tokens/{token_id}", session(d.revokeAgentToken))
 	mux.Handle("GET /api/me/agents/{id}/contacts", session(d.listMyAgentContacts))
+	mux.Handle("POST /api/me/agents/{id}/chats/{chat_id}/messages/stream", session(d.postChatStream))
 	mux.Handle("POST /api/me/agents/{id}/contacts", session(d.createMyAgentContact))
 	mux.Handle("PUT /api/me/agents/{id}/contacts/{contact_id}", session(d.updateMyAgentContact))
 	mux.Handle("DELETE /api/me/agents/{id}/contacts/{contact_id}", session(d.deleteMyAgentContact))

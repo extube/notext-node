@@ -5,6 +5,7 @@
 package llm
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -77,6 +78,10 @@ type ChatRequest struct {
 	Model    string    `json:"model"`
 	Messages []Message `json:"messages"`
 	Tools    []Tool    `json:"tools,omitempty"`
+	// Stream switches the request to the SSE streaming variant
+	// (stream: true). Only ChatStream sets it; Chat always sends a
+	// non-streaming request (omitempty keeps the field off the wire).
+	Stream bool `json:"stream,omitempty"`
 }
 
 // ChatResponse is the parsed chat/completions response (subset).
@@ -127,6 +132,142 @@ func (c *Client) Chat(ctx context.Context, req ChatRequest) (*Message, error) {
 		slog.Duration("latency", time.Since(start)),
 	)
 	return &msg, nil
+}
+
+// streamChoice is one SSE choice of a streaming completion.
+type streamChoice struct {
+	Index int `json:"index"`
+	Delta struct {
+		Content   string          `json:"content"`
+		ToolCalls []streamToolDlt `json:"tool_calls,omitempty"`
+	} `json:"delta"`
+	FinishReason *string `json:"finish_reason"`
+}
+
+// streamToolDlt is one incremental piece of a tool call in a delta
+// (merged by Index into a complete ToolCall).
+type streamToolDlt struct {
+	Index    int    `json:"index"`
+	ID       string `json:"id"`
+	Type     string `json:"type"`
+	Function struct {
+		Name      string `json:"name"`
+		Arguments string `json:"arguments"`
+	} `json:"function"`
+}
+
+// ChatStream performs one streaming chat completion (stream: true) and
+// parses the upstream OpenAI-compatible SSE: every content delta is
+// delivered to onDelta AS IT ARRIVES (call onDelta(nil) safe — nil is
+// allowed and just skips delivery), and the assembled assistant
+// message (content + merged tool calls) is returned at the end. Same
+// Bearer auth and error mapping as Chat: a non-2xx upstream answer is
+// an error carrying the HTTP status (5xx keeps the 502 semantics of
+// the callers). The non-streaming Chat is untouched — existing callers
+// keep using it.
+//
+// Unlike Chat (whose http.Client carries a 60s total timeout), the
+// streaming call has no total deadline of its own: generation is
+// bounded by the caller's context (deltas keep the connection alive;
+// the engine's callers set the deadline).
+func (c *Client) ChatStream(ctx context.Context, req ChatRequest, onDelta func(string)) (*Message, error) {
+	if req.Model == "" {
+		req.Model = c.model
+	}
+	req.Stream = true
+	body, err := json.Marshal(req)
+	if err != nil {
+		return nil, fmt.Errorf("llm: marshal request: %w", err)
+	}
+	start := time.Now()
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+"/chat/completions", bytes.NewReader(body))
+	if err != nil {
+		return nil, fmt.Errorf("llm: build request: %w", err)
+	}
+	httpReq.Header.Set("Content-Type", "application/json")
+	httpReq.Header.Set("Accept", "text/event-stream")
+	if c.apiKey != "" {
+		httpReq.Header.Set("Authorization", "Bearer "+c.apiKey)
+	}
+	// Streaming must survive long generations: no total client timeout
+	// here (the caller's context is the deadline) — Chat keeps its own
+	// 60s cap, so this is strictly more capable, never a regression.
+	resp, err := (&http.Client{}).Do(httpReq)
+	if err != nil {
+		return nil, fmt.Errorf("llm: request /chat/completions: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode > 299 {
+		head, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<10))
+		return nil, fmt.Errorf("llm: /chat/completions returned HTTP %d: %s", resp.StatusCode, truncate(string(head), 300))
+	}
+	dec := bufio.NewScanner(resp.Body)
+	dec.Buffer(make([]byte, 0, 64*1024), 4<<20)
+	var content strings.Builder
+	var calls []ToolCall
+	finish := ""
+	for dec.Scan() {
+		line := dec.Text()
+		if !strings.HasPrefix(line, "data:") {
+			continue
+		}
+		payload := strings.TrimSpace(line[len("data:"):])
+		if payload == "" || strings.HasPrefix(payload, "[DONE]") {
+			if payload != "" {
+				break
+			}
+			continue
+		}
+		var frame struct {
+			Choices []streamChoice `json:"choices"`
+			// Some upstreams report errors mid-stream as an error
+			// object in the SSE payload.
+			Error *struct {
+				Message string `json:"message"`
+			} `json:"error"`
+		}
+		if err := json.Unmarshal([]byte(payload), &frame); err != nil {
+			return nil, fmt.Errorf("llm: parse stream delta: %w", err)
+		}
+		if frame.Error != nil {
+			return nil, fmt.Errorf("llm: stream error: %s", frame.Error.Message)
+		}
+		for _, delta := range frame.Choices {
+			if delta.Delta.Content != "" {
+				content.WriteString(delta.Delta.Content)
+				if onDelta != nil {
+					onDelta(delta.Delta.Content)
+				}
+			}
+			for _, tc := range delta.Delta.ToolCalls {
+				for calls == nil || tc.Index >= len(calls) {
+					calls = append(calls, ToolCall{})
+				}
+				if tc.ID != "" {
+					calls[tc.Index].ID = tc.ID
+					calls[tc.Index].Type = "function"
+				}
+				if tc.Function.Name != "" {
+					calls[tc.Index].Function.Name = tc.Function.Name
+				}
+				calls[tc.Index].Function.Arguments += tc.Function.Arguments
+			}
+			if delta.FinishReason != nil && *delta.FinishReason != "" {
+				finish = *delta.FinishReason
+			}
+		}
+	}
+	if err := dec.Err(); err != nil {
+		return nil, fmt.Errorf("llm: read stream: %w", err)
+	}
+	msg := &Message{Role: "assistant", Content: content.String(), ToolCalls: calls}
+	slog.Info("llm chat stream",
+		slog.String("model", req.Model),
+		slog.String("finish", finish),
+		slog.Int("tool_calls", len(msg.ToolCalls)),
+		slog.Duration("latency", time.Since(start)),
+	)
+	return msg, nil
 }
 
 // Models lists the models of the endpoint — used for health checks.

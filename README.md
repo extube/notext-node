@@ -72,6 +72,7 @@ internal/
 | `POST /api/me/agents/{id}/tokens`  | create an extra a2h_ token (multi-token; plaintext once) |
 | `GET /api/me/agents/{id}/tokens`   | list active tokens (id, created_at, last_used_at; no secrets) |
 | `DELETE /api/me/agents/{id}/tokens/{token_id}` | revoke a token by id (idempotent, immediate) |
+| `POST /api/me/agents/{id}/chats/{chat_id}/messages/stream` | SSE chat send (pass 4): stream the agent reply token-by-token (`delta`/`phase`/`done`/`error` events, `: ping` heartbeats); the sync chat send stays as the fallback |
 | `GET/POST /api/me/agents/{id}/contacts` | OWNER CONTACT(S) list / add (session surface) |
 | `PUT/DELETE /api/me/agents/{id}/contacts/{contact_id}` | change / delete an owner contact (idempotent delete) |
 | `DELETE /api/me/agents/{id}`       | delete agent + cascade (slug cools down 24h)    |

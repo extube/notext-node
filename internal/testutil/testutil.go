@@ -32,6 +32,10 @@ type Hub struct {
 	API      http.Handler
 	A2A      http.Handler
 	HubCard  http.Handler
+
+	// APIDeps is the Deps the API router was built from — tests tweak
+	// tunables (e.g. StreamHeartbeat) through it before serving.
+	APIDeps *api.Deps
 }
 
 // New returns a fresh Hub wired to the mock LLM at llmURL.
@@ -63,12 +67,14 @@ func New(t *testing.T, llmURL string) *Hub {
 	// Mirror production mounting: /a2a prefix stripped before the router.
 	a2aMux := http.NewServeMux()
 	a2aMux.Handle("/", http.StripPrefix("/a2a", a2a.NewRouter(a2aDeps)))
+	apiDeps := &api.Deps{DB: d, Persona: assembler, Engine: engine, Skills: executor, LLM: client, Cfg: cfg}
 	return &Hub{
 		DB:       d,
 		Cfg:      cfg,
 		Engine:   engine,
 		Executor: executor,
-		API:      api.NewRouter(&api.Deps{DB: d, Persona: assembler, Engine: engine, Skills: executor, LLM: client, Cfg: cfg}),
+		API:      api.NewRouter(apiDeps),
+		APIDeps:  apiDeps,
 		A2A:      a2aMux,
 		HubCard:  http.HandlerFunc(a2aDeps.ServeHubCard),
 	}
@@ -95,11 +101,25 @@ func MakeToolCall(id, name, args string) ToolCall {
 // MockLLM is a canned OpenAI-compatible chat/completions server. Each
 // chat request consumes the next response (the last one repeats);
 // /models always answers healthy. It records request bodies.
+//
+// Streaming (pass 4): a request with "stream": true is answered with
+// the SAME canned reply encoded as OpenAI-compatible SSE — content
+// replies are split into StreamChunkSize-rune chunks (one `delta`
+// event each), tool-call replies stream one delta carrying the call.
+// Tuneables for tests: StreamDelay pauses before the stream opens,
+// StreamChunkDelay between chunks, StreamStatus forces a non-2xx
+// status (upstream failure — the 502 semantics of the callers).
 type MockLLM struct {
 	srv  *httptest.Server
 	mu   sync.Mutex
 	idx  int
 	reqs []json.RawMessage
+
+	// Streaming tuneables (set before the requests fly).
+	StreamChunkSize  int           // runes per content chunk (default 5)
+	StreamDelay      time.Duration // before the stream opens
+	StreamChunkDelay time.Duration // between content chunks
+	StreamStatus     int           // non-2xx → upstream failure
 }
 
 // URL returns the mock server base URL.
@@ -134,7 +154,20 @@ func NewMockLLM(t *testing.T, replies ...any) *MockLLM {
 		if i < len(replies)-1 {
 			m.idx = i + 1
 		}
+		chunk := m.StreamChunkSize
+		delay := m.StreamDelay
+		chunkDelay := m.StreamChunkDelay
+		status := m.StreamStatus
 		m.mu.Unlock()
+
+		var probe struct {
+			Stream bool `json:"stream"`
+		}
+		_ = json.Unmarshal(body, &probe)
+		if probe.Stream {
+			m.streamReply(t, w, r, replies[i], chunk, delay, chunkDelay, status)
+			return
+		}
 
 		msg := map[string]any{"role": "assistant"}
 		switch v := replies[i].(type) {
@@ -154,4 +187,72 @@ func NewMockLLM(t *testing.T, replies ...any) *MockLLM {
 	}))
 	t.Cleanup(m.srv.Close)
 	return m
+}
+
+// streamReply serves one canned reply as OpenAI-compatible SSE.
+func (m *MockLLM) streamReply(t *testing.T, w http.ResponseWriter, r *http.Request, reply any, chunkSize int, delay, chunkDelay time.Duration, status int) {
+	t.Helper()
+	if delay > 0 {
+		select {
+		case <-time.After(delay):
+		case <-r.Context().Done():
+			return
+		}
+	}
+	if status != 0 && (status < 200 || status > 299) {
+		w.WriteHeader(status)
+		_, _ = io.WriteString(w, `{"error":{"message":"upstream exploded"}}`)
+		return
+	}
+	fl, _ := w.(http.Flusher)
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.WriteHeader(http.StatusOK)
+	frame := func(delta map[string]any, finish any) {
+		resp := map[string]any{
+			"id": "chatcmpl-mock", "model": "mock-model",
+			"choices": []map[string]any{{"delta": delta, "finish_reason": finish}},
+		}
+		b, _ := json.Marshal(resp)
+		_, _ = io.WriteString(w, "data: "+string(b)+"\n\n")
+		fl.Flush()
+	}
+	switch v := reply.(type) {
+	case string:
+		if chunkSize <= 0 {
+			chunkSize = 5
+		}
+		runes := []rune(v)
+		for off := 0; off < len(runes); off += chunkSize {
+			end := off + chunkSize
+			if end > len(runes) {
+				end = len(runes)
+			}
+			frame(map[string]any{"content": string(runes[off:end])}, nil)
+			if chunkDelay > 0 {
+				select {
+				case <-time.After(chunkDelay):
+				case <-r.Context().Done():
+					return
+				}
+			}
+		}
+	case []ToolCall:
+		for i, tc := range v {
+			b, err := json.Marshal(tc)
+			if err != nil {
+				t.Errorf("mock LLM stream: marshal tool call: %v", err)
+				return
+			}
+			// The delta carries the tool call with its stream index.
+			var raw map[string]any
+			_ = json.Unmarshal(b, &raw)
+			raw["index"] = i
+			frame(map[string]any{"tool_calls": []any{raw}}, nil)
+		}
+	default:
+		t.Errorf("mock LLM stream: unsupported reply type %T", v)
+	}
+	frame(map[string]any{}, "stop")
+	_, _ = io.WriteString(w, "data: [DONE]\n\n")
+	fl.Flush()
 }

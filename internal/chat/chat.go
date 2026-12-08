@@ -126,6 +126,95 @@ func (e *Engine) execTool(ctx context.Context, exec ToolExecutor, tc llm.ToolCal
 	return result
 }
 
+// StreamHandler receives the events of a streaming run. Both fields
+// are optional (nil skips delivery). Delta is called for every answer
+// text delta AS IT ARRIVES, in order; Phase is called once per hub
+// tool execution, right before the tool runs (tool executions are NOT
+// streamed — they emit phase events).
+type StreamHandler struct {
+	Delta func(text string)
+	Phase func(tool string)
+}
+
+func (h StreamHandler) emitDelta(text string) {
+	if h.Delta != nil && text != "" {
+		h.Delta(text)
+	}
+}
+
+func (h StreamHandler) emitPhase(tool string) {
+	if h.Phase != nil && tool != "" {
+		h.Phase(tool)
+	}
+}
+
+// RunStream is Run with a streaming final answer: the SAME tool loop,
+// with the LLM called through the streaming client. Text deltas of
+// every generated turn are delivered to h.Delta in order (tool-call
+// turns carry no content deltas on the wire; if a model does emit
+// content before requesting tools, those deltas are part of the
+// persisted assistant tool-call turn — the stream stays a faithful
+// view of what is stored). Tool executions are not streamed: h.Phase
+// fires per tool start. Persist semantics are byte-identical to Run.
+func (e *Engine) RunStream(ctx context.Context, o Options, h StreamHandler) (string, error) {
+	return e.runLLMStream(ctx, o, h)
+}
+
+// RunGuardedStream is RunGuarded with a streaming reply. An off-topic
+// message short-circuits with NO LLM call: the canned polite stub is
+// delivered as ONE delta event and returned (guarded=true — the caller
+// persists it marked "dangerous", exactly like the sync path).
+func (e *Engine) RunGuardedStream(ctx context.Context, o Options, h StreamHandler) (reply string, guarded bool, err error) {
+	if o.Guardrails && IsOffTopic(lastUserMessage(o.History)) {
+		stub := GuardrailStub(o.Lang)
+		h.emitDelta(stub)
+		return stub, true, nil
+	}
+	reply, err = e.runLLMStream(ctx, o, h)
+	return reply, false, err
+}
+
+// runLLMStream runs the tool-use loop against the LLM with streaming.
+// The loop shape is byte-identical to runLLM; only the LLM call and the
+// phase event differ.
+func (e *Engine) runLLMStream(ctx context.Context, o Options, h StreamHandler) (string, error) {
+	msgs := make([]llm.Message, 0, len(o.History)+1)
+	msgs = append(msgs, llm.Message{Role: "system", Content: o.System})
+	msgs = append(msgs, TrimHistoryMessages(o.History, e.MaxCtxTokens)...)
+
+	for round := 0; ; round++ {
+		req := llm.ChatRequest{Model: "", Messages: msgs}
+		if o.Tools != nil && round < maxToolRounds {
+			req.Tools = o.Tools
+		}
+		reply, err := e.LLM.ChatStream(ctx, req, h.Delta)
+		if err != nil {
+			return "", fmt.Errorf("chat: llm: %w", err)
+		}
+		if len(reply.ToolCalls) == 0 || req.Tools == nil {
+			return reply.Content, nil
+		}
+
+		msgs = append(msgs, *reply)
+		if o.Persist != nil {
+			if err := o.Persist(*reply); err != nil {
+				return "", fmt.Errorf("chat: persist tool call: %w", err)
+			}
+		}
+		for _, tc := range reply.ToolCalls {
+			h.emitPhase(tc.Function.Name)
+			result := e.execTool(ctx, o.Exec, tc)
+			toolMsg := llm.Message{Role: "tool", ToolCallID: tc.ID, Content: result}
+			msgs = append(msgs, toolMsg)
+			if o.Persist != nil {
+				if err := o.Persist(toolMsg); err != nil {
+					return "", fmt.Errorf("chat: persist tool result: %w", err)
+				}
+			}
+		}
+	}
+}
+
 // HistoryFromConversation converts stored chat messages to LLM history.
 // role: user → user, agent → assistant (with tool_calls when stored),
 // tool → tool (with tool_call_id from metadata).

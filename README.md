@@ -220,6 +220,7 @@ make migrate   # apply migrations
 AGENTS.md             ← rules for AI agents working in this repository
 Makefile              ← run / test / migrate
 cmd/, internal/       ← the Go service (see above)
+docs/                 ← landed revision notes (pass-1.md = latest pass)
 README.md             ← this file
 ```
 

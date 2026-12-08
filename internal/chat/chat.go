@@ -82,6 +82,7 @@ func (e *Engine) runLLM(ctx context.Context, o Options) (string, error) {
 	msgs = append(msgs, llm.Message{Role: "system", Content: o.System})
 	msgs = append(msgs, TrimHistoryMessages(o.History, e.MaxCtxTokens)...)
 
+	repaired := false
 	for round := 0; ; round++ {
 		req := llm.ChatRequest{Model: "", Messages: msgs, MaxTokens: e.MaxTokens}
 		if o.Tools != nil && round < maxToolRounds {
@@ -92,6 +93,24 @@ func (e *Engine) runLLM(ctx context.Context, o Options) (string, error) {
 			return "", fmt.Errorf("chat: llm: %w", err)
 		}
 		if len(reply.ToolCalls) == 0 || req.Tools == nil {
+			// §CONTINUATION-REPAIR (owner bug report 2026-12-08): the
+			// model sometimes announces an action and stops mid-plan
+			// ("Сейчас спрошу «Кибер-Безопасность»:" — trailing colon,
+			// no tool call, turn over; the user must ask again). ONE
+			// repair round continues it: the announced turn is persisted
+			// (the transcript shows it), and the instruction turn forces
+			// either the tool call or the final answer.
+			if !repaired && announcesAction(reply.Content) {
+				repaired = true
+				msgs = append(msgs, *reply)
+				if o.Persist != nil {
+					if err := o.Persist(*reply); err != nil {
+						return "", fmt.Errorf("chat: persist announced turn: %w", err)
+					}
+				}
+				msgs = append(msgs, llm.Message{Role: "user", Content: repairPrompt})
+				continue
+			}
 			return reply.Content, nil
 		}
 
@@ -207,6 +226,7 @@ func (e *Engine) runLLMStream(ctx context.Context, o Options, h StreamHandler) (
 	msgs = append(msgs, llm.Message{Role: "system", Content: o.System})
 	msgs = append(msgs, TrimHistoryMessages(o.History, e.MaxCtxTokens)...)
 
+	repaired := false
 	for round := 0; ; round++ {
 		req := llm.ChatRequest{Model: "", Messages: msgs, MaxTokens: e.MaxTokens}
 		if o.Tools != nil && round < maxToolRounds {
@@ -217,6 +237,21 @@ func (e *Engine) runLLMStream(ctx context.Context, o Options, h StreamHandler) (
 			return "", fmt.Errorf("chat: llm: %w", err)
 		}
 		if len(reply.ToolCalls) == 0 || req.Tools == nil {
+			// §CONTINUATION-REPAIR: the same one-shot repair as the sync
+			// runLLM — the repair round's deltas stream live (the user
+			// watches the continuation), and the announced turn persists
+			// exactly like a tool-call turn.
+			if !repaired && announcesAction(reply.Content) {
+				repaired = true
+				msgs = append(msgs, *reply)
+				if o.Persist != nil {
+					if err := o.Persist(*reply); err != nil {
+						return "", fmt.Errorf("chat: persist announced turn: %w", err)
+					}
+				}
+				msgs = append(msgs, llm.Message{Role: "user", Content: repairPrompt})
+				continue
+			}
 			return reply.Content, nil
 		}
 
@@ -295,6 +330,22 @@ func MetadataForToolResult(toolCallID string) string {
 
 // ErrNoReply is returned when the model produced an empty answer.
 var ErrNoReply = errors.New("chat: model returned an empty reply")
+
+// repairPrompt is the ONE-shot continuation instruction of the
+// §CONTINUATION-REPAIR: a reply that announces an action and stops
+// mid-plan is continued immediately (call the tool, or give the final
+// answer) instead of leaving the user to ask again.
+const repairPrompt = "Your previous message announced an action but ended without performing it. Continue now: if a needed tool is offered, call it; otherwise give the final answer in words. Do not announce an action without performing it."
+
+// announcesAction reports whether a reply ends mid-plan: an announced
+// but unperformed action (the text trails off at a colon — "Сейчас
+// спрошу «X»:" with nothing after). A final answer legitimately ends
+// with a sentence, a list item or a question; a TRAILING COLON means
+// the list/action it promised never arrived — an incomplete reply
+// either way.
+func announcesAction(content string) bool {
+	return strings.HasSuffix(strings.TrimSpace(content), ":")
+}
 
 // TrimContent truncates content to a maximum display length.
 func TrimContent(s string, n int) string {

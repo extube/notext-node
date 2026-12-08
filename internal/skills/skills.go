@@ -226,11 +226,17 @@ func (e *Executor) Execute(ctx context.Context, cc *CallContext, name, argsJSON 
 		if err != nil {
 			return "", err
 		}
+		if contacts == nil {
+			contacts = []Contact{} // marshal as [] — a nil slice serializes as the garbage literal `null`
+		}
 		return db.JSONMarshal(contacts), nil
 	case SkillNetworking:
 		bonds, err := e.Networking(ctx, cc.AgentID, 10)
 		if err != nil {
 			return "", err
+		}
+		if bonds == nil {
+			bonds = []Bond{} // marshal as [] — a nil slice serializes as the garbage literal `null`
 		}
 		return db.JSONMarshal(bonds), nil
 	case SkillContactAgent:

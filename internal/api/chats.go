@@ -123,20 +123,6 @@ func (d *Deps) postChat(w http.ResponseWriter, r *http.Request) {
 	// the outreach guardrail budgets open.
 	cc := skills.NewCallContext(agent.ID, agent.Slug, conv.ID, true)
 
-	// Seeker-by-default (owner directive 2026-12-08, tier 2): the
-	// outreach skills (contact_agent, get_owner_contact) are offered
-	// ONLY on explicit user intent in the current message — or when this
-	// conversation already carries outbound contact tasks (a contact
-	// dialogue in progress keeps its tools). On an ordinary seek turn
-	// they are physically absent; the model cannot misfire.
-	allowOutreach := chat.IsOutreachIntent(body.Message)
-	if !allowOutreach {
-		if n, err := d.DB.CountContactTasks(r.Context(), agent.ID, conv.ID); err == nil && n > 0 {
-			allowOutreach = true
-		}
-	}
-	tools := chat.UserChatTools(skills.Definitions(), allowOutreach)
-
 	toolPersist := func(m llm.Message) error {
 		role := m.Role
 		metadata := ""
@@ -154,7 +140,7 @@ func (d *Deps) postChat(w http.ResponseWriter, r *http.Request) {
 	reply, guarded, err := d.Engine.RunGuarded(r.Context(), chat.Options{
 		System:  system,
 		History: history,
-		Tools:   tools,
+		Tools:   skills.Definitions(),
 		Exec: func(ctx context.Context, name, args string) (string, error) {
 			return d.Skills.Execute(ctx, cc, name, args)
 		},

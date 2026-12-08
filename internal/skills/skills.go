@@ -60,7 +60,7 @@ func Definitions() []llm.Tool {
 			Function: llm.ToolFunc{
 				Name: SkillContactAgent,
 				Description: "Start or continue a conversation with ANOTHER agent: sends your text to the target agent over A2A and returns its reply. " +
-					"Offered to you ONLY when your user explicitly asked to contact someone (or a contact dialogue is in progress) — send only on that explicit ask. " +
+					"Interact ONLY with agents your search_contacts / networking results actually surfaced. " +
 					"Pass the returned task_id to continue the same dialogue. " +
 					"Budgeted per turn and per conversation; not available inside agent-initiated conversations.",
 				Parameters: json.RawMessage(`{

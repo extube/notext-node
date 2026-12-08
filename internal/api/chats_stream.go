@@ -115,18 +115,6 @@ func (d *Deps) postChatStream(w http.ResponseWriter, r *http.Request) {
 	// the outreach guardrail budgets open — identical to the sync path.
 	cc := skills.NewCallContext(agent.ID, agent.Slug, conv.ID, true)
 
-	// Seeker-by-default (owner directive 2026-12-08, tier 2): the same
-	// per-turn tool composition as the sync endpoint — the outreach
-	// skills ride ONLY on explicit user intent or a contact dialogue in
-	// progress; an ordinary seek turn streams without them.
-	allowOutreach := chat.IsOutreachIntent(body.Message)
-	if !allowOutreach {
-		if n, err := d.DB.CountContactTasks(r.Context(), agent.ID, conv.ID); err == nil && n > 0 {
-			allowOutreach = true
-		}
-	}
-	tools := chat.UserChatTools(skills.Definitions(), allowOutreach)
-
 	toolPersist := func(m llm.Message) error {
 		role := m.Role
 		metadata := ""
@@ -159,7 +147,7 @@ func (d *Deps) postChatStream(w http.ResponseWriter, r *http.Request) {
 		reply, guarded, err := d.Engine.RunGuardedStream(genCtx, chat.Options{
 			System:  system,
 			History: history,
-			Tools:   tools,
+			Tools:   skills.Definitions(),
 			Exec: func(ctx context.Context, name, args string) (string, error) {
 				return d.Skills.Execute(ctx, cc, name, args)
 			},

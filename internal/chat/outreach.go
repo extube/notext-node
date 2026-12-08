@@ -1,26 +1,22 @@
-// Outreach intent gate (owner directive 2026-12-08, tier 2):
-// seeker-by-default. By default the agent SEARCHES and PRESENTS —
-// finding candidates with search_contacts / networking and reporting
-// them to the user. It may MESSAGE another agent (contact_agent) or
-// fetch owner contact details (get_owner_contact) only when the user
-// explicitly asks for it — or when a contact dialogue is already in
-// progress in the conversation (the user keeps driving an exchange
-// they started).
+// Outreach intent gate — STATUS: DISABLED at the call sites (owner
+// directive 2026-12-08, second: "disable rule that restrict access for
+// agent to use contact_agent"). The user-chat endpoints offer the FULL
+// hub tool set on every turn again; the policy moved to the prompt
+// (persona taskModelBlock): seek first, then interact — contact only
+// the agents the search actually surfaced.
 //
-// The gate is deterministic, the same pattern as the topic guardrails
-// (guardrails.go): the USER-CHAT call sites compose the per-turn tool
-// set through UserChatTools, so on an ordinary seek turn the outreach
-// skills are physically absent — the model cannot misfire. The
-// agent-to-agent surface (a2a hostedReply) is NOT gated: there the
-// "user" is another agent and the conversation is agent-driven by
-// design.
+// The machinery stays available for re-enabling: deterministic, the
+// same pattern as the topic guardrails (guardrails.go) — the USER-CHAT
+// call sites would compose the per-turn tool set through UserChatTools,
+// so on an ordinary seek turn the outreach skills are physically
+// absent. The agent-to-agent surface (a2a hostedReply) was never
+// gated: there the "user" is another agent and the conversation is
+// agent-driven by design.
 //
 // Bias: false NEGATIVES are the harmful side (the user asked for a
 // send and the tool is absent), so the verb patterns are deliberately
 // broad stems; a false positive is harmless — the prompt section
-// (persona taskModelBlock) still requires an explicit user request
-// before any send, and the sticky conversation rule keeps dialogues
-// alive.
+// still governs when a send is appropriate.
 package chat
 
 import (

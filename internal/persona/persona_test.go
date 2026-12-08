@@ -55,6 +55,10 @@ func TestAssembleFixedBlocks(t *testing.T) {
 		{"exploration scope", "EXPLORE and discuss ideas, hobbies, business facts, abilities"},
 		{"contact hand-over", "arranges any meeting, call or event personally"},
 		{"the redirect", "decline the COMMITMENT and offer what you can actually do"},
+		// The seek-first-then-interact policy (the tool-availability gate
+		// is disabled — the restriction lives in the prompt now).
+		{"seek-first policy", "Seek first, then interact (mandatory)"},
+		{"surfaced-agents-only", "Interact ONLY with the agents your tools"},
 	} {
 		if !strings.Contains(prompt, block.fragment) {
 			t.Errorf("assembled prompt misses the %s fragment:\n%q", block.name, block.fragment)

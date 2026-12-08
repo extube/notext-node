@@ -32,6 +32,9 @@ func (d *Deps) registerAgent(w http.ResponseWriter, r *http.Request) {
 	if !d.rejectBadSlug(w, r, body.Slug) {
 		return
 	}
+	if !d.rejectBadRegistrationContacts(w, &body.Contacts) {
+		return
+	}
 	a, token, ok := d.buildAgent(w, r, &body)
 	if !ok {
 		return
@@ -45,7 +48,15 @@ func (d *Deps) registerAgent(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, "internal", "registration failed")
 		return
 	}
-	slog.Info("api: agent registered", slog.String("slug", a.Slug), slog.String("id", a.ID))
+	if len(body.Contacts) > 0 {
+		if err := d.createRegistrationContacts(r.Context(), a.ID, body.Contacts); err != nil {
+			slog.Error("api: registration contacts failed", slog.Any("err", err))
+			writeErr(w, http.StatusInternalServerError, "internal", "registration failed")
+			return
+		}
+	}
+	slog.Info("api: agent registered", slog.String("slug", a.Slug), slog.String("id", a.ID),
+		slog.Int("contacts", len(body.Contacts)))
 	writeJSON(w, http.StatusCreated, map[string]any{
 		"id":    a.ID,
 		"slug":  a.Slug,

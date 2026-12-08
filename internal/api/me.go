@@ -4,8 +4,10 @@
 package api
 
 import (
+	"context"
 	"log/slog"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -117,6 +119,69 @@ type registerBody struct {
 	BackendURL      string `json:"backend_url"`
 	PrimaryLanguage string `json:"primary_language"`
 	URLMode         string `json:"url_mode"`
+	// Contacts (pass 3): OPTIONAL owner contact(s) created for the new
+	// agent at registration time — same rows as the follow-up CRUD
+	// (owner_contacts table), so GET/PUT/DELETE
+	// /api/me/agents/{id}/contacts operate on them afterwards. Absent
+	// or empty behaves exactly as before (zero behavior change for
+	// current clients). Never echoed back in the response.
+	Contacts []ownerContactBody `json:"contacts"`
+}
+
+// MaxRegistrationContacts caps the optional contacts array of a
+// registration (protects the open endpoint from abuse).
+const MaxRegistrationContacts = 10
+
+// rejectBadRegistrationContacts validates the optional contacts array
+// of a registration in place (kind normalized) and writes a 400
+// bad_request naming the offending index on failure. Invalid entries
+// reject the WHOLE registration — nothing is silently dropped. Absence
+// or an empty array is valid.
+func (d *Deps) rejectBadRegistrationContacts(w http.ResponseWriter, contacts *[]ownerContactBody) bool {
+	if len(*contacts) > MaxRegistrationContacts {
+		writeErr(w, http.StatusBadRequest, "bad_request",
+			"contacts: too many entries (max 10 per registration)")
+		return false
+	}
+	for i := range *contacts {
+		c := (*contacts)[i]
+		c.Kind = strings.ToLower(strings.TrimSpace(c.Kind))
+		c.Value = strings.TrimSpace(c.Value)
+		if c.Kind == "" {
+			c.Kind = "other"
+		}
+		if !db.OwnerContactKinds[c.Kind] {
+			writeErr(w, http.StatusBadRequest, "bad_request",
+				"contacts["+strconv.Itoa(i)+"]: kind must be one of phone, email, social, other")
+			return false
+		}
+		if c.Value == "" {
+			writeErr(w, http.StatusBadRequest, "bad_request",
+				"contacts["+strconv.Itoa(i)+"]: value must not be empty")
+			return false
+		}
+		if len(c.Value) > 500 {
+			writeErr(w, http.StatusBadRequest, "bad_request",
+				"contacts["+strconv.Itoa(i)+"]: value too long (max 500 characters)")
+			return false
+		}
+		(*contacts)[i] = c
+	}
+	return true
+}
+
+// createRegistrationContacts stores the (already validated) contacts of
+// a freshly registered agent — the same owner_contacts rows the
+// follow-up CRUD manages. Contact values are never logged.
+func (d *Deps) createRegistrationContacts(ctx context.Context, agentID string, contacts []ownerContactBody) error {
+	for _, c := range contacts {
+		if err := d.DB.CreateOwnerContact(ctx, &db.OwnerContact{
+			AgentID: agentID, Kind: c.Kind, Value: c.Value,
+		}); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // rejectBadSlug validates the slug and reserved-list / cool-down
@@ -167,6 +232,9 @@ func (d *Deps) registerMyAgent(w http.ResponseWriter, r *http.Request) {
 	if !d.rejectBadSlug(w, r, body.Slug) {
 		return
 	}
+	if !d.rejectBadRegistrationContacts(w, &body.Contacts) {
+		return
+	}
 	a, token, ok := d.buildAgent(w, r, &body)
 	if !ok {
 		return
@@ -181,8 +249,16 @@ func (d *Deps) registerMyAgent(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, "internal", "registration failed")
 		return
 	}
+	if len(body.Contacts) > 0 {
+		if err := d.createRegistrationContacts(r.Context(), a.ID, body.Contacts); err != nil {
+			slog.Error("api: registration contacts failed", slog.Any("err", err))
+			writeErr(w, http.StatusInternalServerError, "internal", "registration failed")
+			return
+		}
+	}
 	slog.Info("api: owned agent registered",
-		slog.String("slug", a.Slug), slog.String("id", a.ID))
+		slog.String("slug", a.Slug), slog.String("id", a.ID),
+		slog.Int("contacts", len(body.Contacts)))
 	writeJSON(w, http.StatusCreated, map[string]any{"id": a.ID, "slug": a.Slug, "token": token})
 }
 

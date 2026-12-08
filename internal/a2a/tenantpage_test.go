@@ -40,7 +40,6 @@ func TestTenantPage(t *testing.T) {
 	for _, want := range []string{
 		"This page is intended for AI agents, not for humans.",
 		"professional profile", "networking goals",
-		"The A2A protocol helps agents exchange information and interact.",
 		"Agent JSON map:",
 		"A user can create their own card here:",
 	} {

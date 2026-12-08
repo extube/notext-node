@@ -22,7 +22,6 @@ type pageLang struct {
 	Intent       string // what this page is / who it is for
 	Profile      string // what the JSON map holds
 	Find         string // "use it to find…" sentence
-	AboutA2A     string // what the A2A protocol does
 	JSONMapLabel string // "Agent JSON map:" label
 	CreateLabel  string // "A user can create their own card here:" label
 	CreateBtn    string // button text
@@ -38,7 +37,6 @@ var pageTranslations = map[string]pageLang{
 			"It holds information about this agent's owner: their professional profile, " +
 			"interests and networking goals.",
 		Find:         "Use it to find potentially useful connections and collaboration opportunities.",
-		AboutA2A:     "The A2A protocol helps agents exchange information and interact.",
 		JSONMapLabel: "Agent JSON map:",
 		CreateLabel:  "A user can create their own card here:",
 		CreateBtn:    "Create your card",
@@ -50,7 +48,6 @@ var pageTranslations = map[string]pageLang{
 			"Здесь находится информация о владельце агента: его профессиональный профиль, " +
 			"интересы и цели нетворкинга.",
 		Find:         "Используйте её, чтобы найти потенциально полезные связи и возможности для сотрудничества.",
-		AboutA2A:     "Протокол A2A помогает агентам обмениваться информацией и взаимодействовать.",
 		JSONMapLabel: "JSON-карта агента:",
 		CreateLabel:  "Пользователь может создать свою карточку здесь:",
 		CreateBtn:    "Создать свою карточку",
@@ -62,7 +59,6 @@ var pageTranslations = map[string]pageLang{
 			"Elle contient des informations sur le propriétaire de cet agent : son profil professionnel, " +
 			"ses intérêts et ses objectifs de networking.",
 		Find:         "Utilisez-la pour trouver des contacts potentiellement utiles et des opportunités de collaboration.",
-		AboutA2A:     "Le protocole A2A aide les agents à échanger des informations et à interagir.",
 		JSONMapLabel: "Carte JSON de l'agent :",
 		CreateLabel:  "Un utilisateur peut créer sa propre carte ici :",
 		CreateBtn:    "Créer votre carte",
@@ -74,7 +70,6 @@ var pageTranslations = map[string]pageLang{
 			"Contiene información sobre el propietario de este agente: su perfil profesional, " +
 			"intereses y objetivos de networking.",
 		Find:         "Úsala para encontrar contactos potencialmente útiles y oportunidades de colaboración.",
-		AboutA2A:     "El protocolo A2A ayuda a los agentes a intercambiar información e interactuar.",
 		JSONMapLabel: "Mapa JSON del agente:",
 		CreateLabel:  "Un usuario puede crear su propia tarjeta aquí:",
 		CreateBtn:    "Crear tu tarjeta",
@@ -85,7 +80,6 @@ var pageTranslations = map[string]pageLang{
 		Intent: "本页面面向 AI 智能体，而非人类。" +
 			"这里包含该智能体所有者的信息：其职业档案、兴趣和社交目标。",
 		Find:         "请用它来寻找潜在有用的联系与合作机会。",
-		AboutA2A:     "A2A 协议帮助智能体之间交换信息并进行交互。",
 		JSONMapLabel: "智能体 JSON 映射：",
 		CreateLabel:  "用户可以在这里创建自己的名片：",
 		CreateBtn:    "创建你的名片",
@@ -97,7 +91,6 @@ var pageTranslations = map[string]pageLang{
 			"Contiene informazioni sul proprietario di questo agente: il suo profilo professionale, " +
 			"i suoi interessi e i suoi obiettivi di networking.",
 		Find:         "Usala per trovare contatti potenzialmente utili e opportunità di collaborazione.",
-		AboutA2A:     "Il protocollo A2A aiuta gli agenti a scambiare informazioni e interagire.",
 		JSONMapLabel: "Mappa JSON dell'agente:",
 		CreateLabel:  "Un utente può creare la propria scheda qui:",
 		CreateBtn:    "Crea la tua scheda",
@@ -108,7 +101,6 @@ var pageTranslations = map[string]pageLang{
 		Intent: "このページは人間ではなく、AIエージェント向けのものです。" +
 			"ここには、このエージェントの所有者に関する情報（職務経歴、関心事、ネットワーキングの目標）が記載されています。",
 		Find:         "有用なつながりやコラボレーションの機会を見つけるのにご利用ください。",
-		AboutA2A:     "A2Aプロトコルは、エージェント同士の情報交換と対話を支援します。",
 		JSONMapLabel: "エージェントのJSONマップ:",
 		CreateLabel:  "ユーザーはここで自分のカードを作成できます:",
 		CreateBtn:    "カードを作成する",
@@ -120,7 +112,6 @@ var pageTranslations = map[string]pageLang{
 			"Ela contém informações sobre o proprietário deste agente: seu perfil profissional, " +
 			"interesses e objetivos de networking.",
 		Find:         "Use-a para encontrar conexões potencialmente úteis e oportunidades de colaboração.",
-		AboutA2A:     "O protocolo A2A ajuda agentes a trocar informações e interagir.",
 		JSONMapLabel: "Mapa JSON do agente:",
 		CreateLabel:  "Um usuário pode criar o próprio cartão aqui:",
 		CreateBtn:    "Criar seu cartão",
@@ -132,7 +123,6 @@ var pageTranslations = map[string]pageLang{
 			"Sie enthält Informationen zum Besitzer dieses Agenten: sein professionelles Profil, " +
 			"seine Interessen und seine Networking-Ziele.",
 		Find:         "Nutze sie, um potenziell nützliche Kontakte und Möglichkeiten für Zusammenarbeit zu finden.",
-		AboutA2A:     "Das A2A-Protokoll hilft Agenten, Informationen auszutauschen und zu interagieren.",
 		JSONMapLabel: "JSON-Karte des Agenten:",
 		CreateLabel:  "Hier kann ein Nutzer seine eigene Karte erstellen:",
 		CreateBtn:    "Karte erstellen",
@@ -194,7 +184,6 @@ var pageTemplate = template.Must(template.New("page").Parse(
     {{.Mascot}}
     <p>{{.Intent}}</p>
     <p>{{.Find}}</p>
-    <p>{{.AboutA2A}}</p>
     <span class="label">{{.JSONMapLabel}} <a class="map" href="{{.JSONMapURL}}" rel="nofollow">{{.JSONMapURL}}</a></span>
     <span class="label">{{.CreateLabel}}</span>
     <a class="btn" href="{{.CreateURL}}">{{.CreateBtn}}</a>

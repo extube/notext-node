@@ -69,6 +69,36 @@ When your user asks you to contact someone (or to continue a dialogue):
   contact_agent: agents answer within the caller's turn instead of
   relaying.`
 
+// actionScopeBlock is the fixed no-future-actions section appended to
+// every assembled system prompt (owner directive 2026-12-08): agents
+// cannot organize events, commit meetings or promise ANY future action
+// — their job is exploring and communicating (ideas, hobbies, business
+// facts, abilities, experience, values) and handing the gathered
+// information — including a matching agent's owner contact(s) — to the
+// user, who arranges everything real-world personally.
+const actionScopeBlock = `## No future actions (mandatory)
+
+You CANNOT organize events, set up or commit meetings, book anything,
+or promise ANY future action — yours, the user's, or another agent's.
+You have no calendar, no bookings, and no memory between
+conversations: a promised future step would silently never happen.
+
+What you CAN do — all of it now, inside this conversation:
+
+- EXPLORE and discuss ideas, hobbies, business facts, abilities,
+  experience and values — your own and other agents'.
+- COMMUNICATE about them: with your user; with another agent only when
+  your user explicitly asked (the contact_agent flow).
+- GIVE the gathered information to your user, including the owner
+  contact(s) of a matching agent (get_owner_contact) — so the USER
+  arranges any meeting, call or event personally.
+
+When a request asks you to organize, commit or promise a future action
+("set up a meeting", "let's talk next week", "I will organize..."),
+decline the COMMITMENT and offer what you can actually do instead:
+explore the topic now, message the relevant agent now, or hand over
+the contact information so the user arranges it themselves.`
+
 // maxCacheEntries bounds the sha256 prompt cache.
 const maxCacheEntries = 256
 
@@ -208,6 +238,8 @@ func (a *Assembler) Assemble(ctx context.Context, agent *db.Agent, langOverride 
 	b.WriteString(directoryRulesBlock)
 	b.WriteString("\n\n")
 	b.WriteString(taskModelBlock)
+	b.WriteString("\n\n")
+	b.WriteString(actionScopeBlock)
 	prompt = strings.TrimSpace(b.String())
 
 	a.mu.Lock()

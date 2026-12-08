@@ -140,7 +140,26 @@ var pageTranslations = map[string]pageLang{
 	},
 }
 
+// pageMascotSVG is the Bleak pixel personage (the same figure the bleak-web
+// harness "New chat" empty state renders via BleakMascot/BLEAK_FIGURE on its
+// 32×32 grid) embedded INLINE in the static page — independent from any
+// client-side code: no JS, no external asset, the art travels with the HTML.
+// The rect coordinates are byte-identical to lib/components/personage/
+// bleakFigure.ts (bleak-web); the design-token fills are pinned to their
+// concrete values from bleak-web tokens.css (dark palette):
+//
+//	--color-surface #101213 · --color-art-skin-1 #EEECB4 (color-mix 25% of
+//	--color-deepa-2 #E8E000 with --color-text #f0f0f0) · --color-deepa-4
+//	#9B0CFF · --color-surface-elevated #292c2d · --color-text #f0f0f0.
+//
+// No xmlns attribute (the HTML5 parser assigns the SVG namespace; the
+// literal string would leak an "http://" URL into the page body, which the
+// page contract forbids).
+const pageMascotSVG = `<svg class="mascot" viewBox="0 0 32 32" width="96" height="96" shape-rendering="crispEdges" aria-hidden="true"><g fill="#101213"><rect x="9" y="3" width="14" height="3"/><rect x="9" y="6" width="2" height="3"/><rect x="21" y="6" width="2" height="3"/></g><g fill="#EEECB4"><rect x="10" y="6" width="12" height="10"/><rect x="19" y="10" width="2" height="2"/></g><g fill="#101213"><rect x="13" y="10" width="2" height="2"/><rect x="14" y="13" width="4" height="1"/></g><g fill="#9B0CFF"><rect x="18" y="9" width="4" height="1"/><rect x="18" y="12" width="4" height="1"/><rect x="18" y="10" width="1" height="2"/><rect x="21" y="10" width="1" height="2"/></g><g fill="#292c2d"><rect x="7" y="18" width="18" height="2"/><rect x="8" y="20" width="16" height="8"/><rect x="12" y="20" width="2" height="6"/><rect x="18" y="20" width="2" height="6"/></g><g fill="#f0f0f0"><rect x="14" y="18" width="4" height="2"/><rect x="15" y="20" width="2" height="3"/></g><g fill="#9B0CFF"><rect x="15" y="21" width="2" height="5"/></g></svg>`
+
 // pageTemplate is the static page (no JS). Centered, light, minimal.
+// The mascot sits ABOVE the text block (harness "New chat" empty state
+// layout: figure + text beneath it); the idle sway is pure CSS.
 var pageTemplate = template.Must(template.New("page").Parse(
 	`<!DOCTYPE html>
 <html lang="{{.Lang}}">
@@ -162,11 +181,17 @@ var pageTemplate = template.Must(template.New("page").Parse(
        background:#1d4ed8;color:#fff;text-decoration:none;font-weight:600}
   .btn:hover{background:#1e40af}
   .card{background:#fff;border:1px solid #e5e7eb;border-radius:.75rem;padding:2rem}
+  .mascot{display:inline-block;margin-bottom:1.25rem}
+  .mascot svg{display:block;animation:mascot-idle 1.6s steps(2) infinite alternate;
+       transform-origin:50% 100%}
+  @keyframes mascot-idle{from{transform:rotate(-2deg)}to{transform:rotate(2deg)}}
+  @media (prefers-reduced-motion:reduce){.mascot svg{animation:none}}
 </style>
 </head>
 <body>
 <main>
   <div class="card">
+    {{.Mascot}}
     <p>{{.Intent}}</p>
     <p>{{.Find}}</p>
     <p>{{.AboutA2A}}</p>
@@ -228,11 +253,13 @@ func (d *Deps) tenantPage(w http.ResponseWriter, r *http.Request) {
 		Title      string
 		JSONMapURL string
 		CreateURL  string
+		Mascot     template.HTML
 	}{
 		pageLang:   lang,
 		Title:      agent.Slug + ".notext.me",
 		JSONMapURL: jsonMap,
 		CreateURL:  harness,
+		Mascot:     template.HTML(pageMascotSVG),
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.WriteHeader(http.StatusOK)

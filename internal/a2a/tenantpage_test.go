@@ -48,6 +48,16 @@ func TestTenantPage(t *testing.T) {
 			t.Errorf("page text missing %q", want)
 		}
 	}
+	// The mascot (the Bleak pixel personage, harness "New chat" figure) is
+	// embedded INLINE above the text block — no JS, no external asset.
+	if !strings.Contains(body, `<svg class="mascot"`) {
+		t.Errorf("inline mascot SVG missing: %s", body)
+	}
+	if idx := strings.Index(body, `<svg class="mascot"`); idx >= 0 {
+		if text := strings.Index(body, "This page is intended for AI agents"); text >= 0 && text < idx {
+			t.Errorf("mascot must sit ABOVE the text block (svg at %d, text at %d)", idx, text)
+		}
+	}
 	// The JSON map link is RELATIVE (pass 2: resolves on whatever host
 	// serves the page — never an absolute local address).
 	if !strings.Contains(body, `href=".well-known/agent-card.json"`) {

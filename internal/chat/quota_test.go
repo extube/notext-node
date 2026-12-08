@@ -9,9 +9,9 @@ import (
 	"a2ahub/internal/db"
 )
 
-// TestQuotaGate — the per-user monthly budget (owner directive
+// TestQuotaGate — the per-user DAILY budget (owner directive
 // 2026-12-08): pre-check over/under the cost budget, the meter sink
-// accumulating onto the user's day rows, and the month reset semantics.
+// accumulating onto the user's day row, and the midnight-UTC renewal.
 func TestQuotaGate(t *testing.T) {
 	d, err := db.Open(t.TempDir() + "/quota.db")
 	if err != nil {
@@ -23,9 +23,9 @@ func TestQuotaGate(t *testing.T) {
 	}
 	ctx := context.Background()
 
-	// 8.4 ₽/1M input, 36 ₽/1M output, the monthly budget 100 ₽
-	// (= 1e11 nano-₽).
-	q := &chat.Quota{DB: d, MonthlyNano: 100_000_000_000, PriceInputNano: 8400, PriceOutputNano: 36000}
+	// 8.4 ₽/1M input, 36 ₽/1M output, the daily budget 4 ₽
+	// (= 4e9 nano-₽).
+	q := &chat.Quota{DB: d, DailyNano: 4_000_000_000, PriceInputNano: 8400, PriceOutputNano: 36000}
 	if !q.Enabled() {
 		t.Fatal("the quota must be enabled with a positive budget")
 	}
@@ -40,7 +40,7 @@ func TestQuotaGate(t *testing.T) {
 	}
 	sink(30_000, 1_000) // ≈ (30k×8400 + 1k×36000) / 1e9 = 0.288 ₽
 
-	usage, err := d.MonthUserUsage(ctx, "user-1", time.Now())
+	usage, err := d.DayUserUsage(ctx, "user-1", time.Now())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -55,22 +55,35 @@ func TestQuotaGate(t *testing.T) {
 	// Still under → allowed; the sink keeps accumulating.
 	blocked, sink2 := q.Gate(ctx, "user-1")
 	if blocked {
-		t.Fatal("0.288 ₽ is under the 100 ₽ budget")
+		t.Fatal("0.288 ₽ is under the 4 ₽ daily budget")
 	}
 	sink2(300_000, 3_000) // ≈ 2.88 ₽ more
 
-	// Cross the budget: 0.288 + 2.88 = 3.168 ₽; charge the rest in one
-	// heavy turn and re-gate.
-	if err := d.AddUserUsage(ctx, "user-1", 11_000_000, 200_000); err != nil {
+	// Cross the budget: the two writes sum to 2.916 ₽ (330k×8400 +
+	// 4k×36000); one more turn (100k input = 0.84 ₽) crosses 4 ₽.
+	if err := d.AddUserUsage(ctx, "user-1", 100_000, 2_000); err != nil {
 		t.Fatal(err)
 	}
-	// (11.2M input × 8400 + 200k × 36000) = 93.6e9 + 7.2e9 = 100.8e9 ≥ 1e11.
+	if err := d.AddUserUsage(ctx, "user-1", 100_000, 0); err != nil {
+		t.Fatal(err)
+	}
 	blocked, sinkAfter := q.Gate(ctx, "user-1")
 	if !blocked {
-		t.Fatal("the user crossed the monthly budget — must be blocked")
+		t.Fatal("the user crossed the daily budget — must be blocked")
 	}
 	if sinkAfter != nil {
 		t.Fatal("a blocked user gets no meter sink")
+	}
+
+	// RENEWAL: the next UTC day resets the window (the per-day rows —
+	// Gate re-reads TODAY's row only).
+	tomorrow := time.Now().UTC().AddDate(0, 0, 1)
+	usageTomorrow, err := d.DayUserUsage(ctx, "user-1", tomorrow)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if usageTomorrow.PromptTokens != 0 || usageTomorrow.CompletionTokens != 0 {
+		t.Fatalf("tomorrow's window is not fresh: %+v", usageTomorrow)
 	}
 
 	// Another user is independent.

@@ -180,7 +180,7 @@ A2A_HUB_ADDR=0.0.0.0:8080
 A2A_HUB_DB=tasks.db
 A2A_HUB_MAX_CTX_TOKENS=14000               # history budget (cyrillic-aware estimate)
 A2A_HUB_LLM_MAX_TOKENS=2000                # reply cap per LLM call (0 = uncapped)
-A2A_HUB_QUOTA_MONTHLY_NANO=100000000000    # per-user monthly LLM budget, nano-rubles (100 ₽; 0 = off)
+A2A_HUB_QUOTA_DAILY_NANO=4000000000        # per-user DAILY LLM budget, nano-rubles (4 ₽/day, midnight-UTC renewal; 0 = off)
 A2A_HUB_PRICE_INPUT_NANO=8400              # prompt price, nano-₽/token (8.4 ₽ / 1M tokens)
 A2A_HUB_PRICE_OUTPUT_NANO=36000            # completion price, nano-₽/token (36 ₽ / 1M tokens)
 PUBLIC_BASE_URL=                           # used in Agent Card URLs

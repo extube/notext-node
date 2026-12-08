@@ -299,7 +299,7 @@ func (d *Deps) hostedReply(ctx context.Context, agent *db.Agent, task *db.Task) 
 
 	// §QUOTA (owner directive 2026-12-08): the RECEIVING agent's owner
 	// pays for inbound A2A generations — pre-check + meter sink.
-	quota := chat.Quota{DB: d.DB, MonthlyNano: d.Cfg.QuotaMonthlyNano,
+	quota := chat.Quota{DB: d.DB, DailyNano: d.Cfg.QuotaDailyNano,
 		PriceInputNano: d.Cfg.PriceInputNano, PriceOutputNano: d.Cfg.PriceOutputNano}
 	blocked, usageSink := quota.Gate(ctx, agent.OwnerUserID)
 	if blocked {

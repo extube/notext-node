@@ -82,12 +82,12 @@ func (d *Deps) postChatStream(w http.ResponseWriter, r *http.Request) {
 	// no-duplicate-turn rule as the sync endpoint). A 429 here is a
 	// plain JSON START failure → the client's fallback (quota-blocked
 	// too) → the honest inline error, no generation at all.
-	quota := chat.Quota{DB: d.DB, MonthlyNano: d.Cfg.QuotaMonthlyNano,
+	quota := chat.Quota{DB: d.DB, DailyNano: d.Cfg.QuotaDailyNano,
 		PriceInputNano: d.Cfg.PriceInputNano, PriceOutputNano: d.Cfg.PriceOutputNano}
 	blocked, usageSink := quota.Gate(r.Context(), agent.OwnerUserID)
 	if blocked {
 		writeErr(w, http.StatusTooManyRequests, "quota_exceeded",
-			"monthly token quota exceeded — resets on the 1st")
+			"daily token quota exceeded — renews at midnight UTC")
 		return
 	}
 

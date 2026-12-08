@@ -105,12 +105,12 @@ func (d *Deps) postChat(w http.ResponseWriter, r *http.Request) {
 	// must not lead to a duplicate turn via the sync fallback). The
 	// meter sink rides the engine run below (every round → the owner's
 	// day row).
-	quota := chat.Quota{DB: d.DB, MonthlyNano: d.Cfg.QuotaMonthlyNano,
+	quota := chat.Quota{DB: d.DB, DailyNano: d.Cfg.QuotaDailyNano,
 		PriceInputNano: d.Cfg.PriceInputNano, PriceOutputNano: d.Cfg.PriceOutputNano}
 	blocked, usageSink := quota.Gate(r.Context(), agent.OwnerUserID)
 	if blocked {
 		writeErr(w, http.StatusTooManyRequests, "quota_exceeded",
-			"monthly token quota exceeded — resets on the 1st")
+			"daily token quota exceeded — renews at midnight UTC")
 		return
 	}
 

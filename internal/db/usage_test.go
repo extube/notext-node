@@ -9,7 +9,8 @@ import (
 )
 
 // TestUserUsageMeter — the user_token_usage table (migration 0005):
-// day-row accumulation, month-window summing, and the zero-sink no-op.
+// day-row accumulation, the day-window summing (the quota renews at
+// midnight UTC — tomorrow's row is fresh), and the zero-sink no-op.
 func TestUserUsageMeter(t *testing.T) {
 	d, err := db.Open(t.TempDir() + "/usage.db")
 	if err != nil {
@@ -27,19 +28,19 @@ func TestUserUsageMeter(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	usage, err := d.MonthUserUsage(ctx, "u1", time.Now())
+	usage, err := d.DayUserUsage(ctx, "u1", time.Now())
 	if err != nil {
 		t.Fatal(err)
 	}
 	if usage.PromptTokens != 330_005 || usage.CompletionTokens != 4_007 {
-		t.Fatalf("month usage = %+v", usage)
+		t.Fatalf("day usage = %+v", usage)
 	}
 
 	// A second user is independent.
 	if err := d.AddUserUsage(ctx, "u2", 10, 10); err != nil {
 		t.Fatal(err)
 	}
-	usage2, err := d.MonthUserUsage(ctx, "u2", time.Now())
+	usage2, err := d.DayUserUsage(ctx, "u2", time.Now())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -47,27 +48,35 @@ func TestUserUsageMeter(t *testing.T) {
 		t.Fatalf("user-2 usage = %+v", usage2)
 	}
 
-	// The previous-month window: a row dated last month is excluded from
-	// this month's sum (the quota resets on the 1st).
-	lastMonth := time.Now().UTC().AddDate(0, -1, 0).Format("2006-01") + "-15"
+	// YESTERDAY's row is excluded from TODAY's window: the quota renews
+	// at midnight UTC — a new day starts a fresh row.
+	yesterday := time.Now().UTC().AddDate(0, 0, -1).Format("2006-01-02")
 	if _, err := d.ExecContext(ctx, `INSERT INTO user_token_usage
 		(user_id, day, prompt_tokens, completion_tokens, updated_at)
-		VALUES ('u1', ?, 1000000, 0, ?)`, lastMonth, time.Now().UTC().Format(time.RFC3339)); err != nil {
+		VALUES ('u1', ?, 1000000, 0, ?)`, yesterday, time.Now().UTC().Format(time.RFC3339)); err != nil {
 		t.Fatal(err)
 	}
-	usage, err = d.MonthUserUsage(ctx, "u1", time.Now())
+	usage, err = d.DayUserUsage(ctx, "u1", time.Now())
 	if err != nil {
 		t.Fatal(err)
 	}
 	if usage.PromptTokens != 330_005 {
-		t.Fatalf("last month leaked into the window: %+v", usage)
+		t.Fatalf("yesterday leaked into today's window: %+v", usage)
+	}
+	// ...and tomorrow's window is fresh even before any write.
+	tomorrow, err := d.DayUserUsage(ctx, "u1", time.Now().UTC().AddDate(0, 0, 1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if tomorrow.PromptTokens != 0 || tomorrow.CompletionTokens != 0 {
+		t.Fatalf("tomorrow's window is not fresh: %+v", tomorrow)
 	}
 
 	// Zero-token writes are no-ops (no rows).
 	if err := d.AddUserUsage(ctx, "u3", 0, 0); err != nil {
 		t.Fatal(err)
 	}
-	usage3, err := d.MonthUserUsage(ctx, "u3", time.Now())
+	usage3, err := d.DayUserUsage(ctx, "u3", time.Now())
 	if err != nil {
 		t.Fatal(err)
 	}

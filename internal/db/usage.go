@@ -6,6 +6,7 @@ package db
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
 	"time"
 )
@@ -45,20 +46,21 @@ func (d *DB) AddUserUsage(ctx context.Context, userID string, promptTokens, comp
 	return nil
 }
 
-// MonthUserUsage sums the user's metered tokens over the CALENDAR month
-// containing `now` (the quota window; resets on the 1st, UTC).
-func (d *DB) MonthUserUsage(ctx context.Context, userID string, now time.Time) (UserUsage, error) {
+// DayUserUsage sums the user's metered tokens for the UTC CALENDAR DAY
+// containing `now` (the quota window; renews at midnight UTC).
+func (d *DB) DayUserUsage(ctx context.Context, userID string, now time.Time) (UserUsage, error) {
 	var out UserUsage
 	err := d.QueryRowContext(ctx, `SELECT
-			COALESCE(SUM(prompt_tokens), 0),
-			COALESCE(SUM(completion_tokens), 0)
+			COALESCE(prompt_tokens, 0),
+			COALESCE(completion_tokens, 0)
 		FROM user_token_usage
-		WHERE user_id = ? AND substr(day, 1, 7) = ?`,
-		userID, now.UTC().Format("2006-01")).Scan(&out.PromptTokens, &out.CompletionTokens)
-	if err != nil {
-		return out, fmt.Errorf("db: month user usage: %w", err)
+		WHERE user_id = ? AND day = ?`,
+		userID, dayUTC(now)).Scan(&out.PromptTokens, &out.CompletionTokens)
+	if err != nil && err != sql.ErrNoRows {
+		return out, fmt.Errorf("db: day user usage: %w", err)
 	}
 	out.UserID = userID
+	out.Day = dayUTC(now)
 	return out, nil
 }
 

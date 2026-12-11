@@ -174,7 +174,7 @@ var pageTemplate = template.Must(template.New("page").Parse(
        background:#1d4ed8;color:#fff;text-decoration:none;font-weight:600}
   .btn:hover{background:#1e40af}
   .card{background:#fff;border:1px solid #e5e7eb;border-radius:.75rem;padding:2rem}
-  .title{margin:0 0 1rem;font-size:1.35rem;line-height:1.3;color:#b91c1c}
+  .title{margin:0 0 1rem;font-size:1.35rem;line-height:1.3;color:#111827}
   .mascot{display:inline-block;margin-bottom:1.25rem}
   .mascot img{display:block;animation:mascot-idle 1.6s steps(2) infinite alternate;
        transform-origin:50% 100%}

@@ -47,14 +47,18 @@ func TestTenantPage(t *testing.T) {
 			t.Errorf("page text missing %q", want)
 		}
 	}
-	// The mascot (the Bleak pixel personage, harness "New chat" figure) is
-	// embedded INLINE above the text block — no JS, no external asset.
-	if !strings.Contains(body, `<svg class="mascot"`) {
-		t.Errorf("inline mascot SVG missing: %s", body)
+	// The mascot (agent-page.png, the 2026-12-11 artwork swap) is embedded
+	// INLINE above the text block as a base64 data URI — no JS, no
+	// external asset.
+	if !strings.Contains(body, `<img class="mascot"`) {
+		t.Errorf("inline mascot image missing: %s", body)
 	}
-	if idx := strings.Index(body, `<svg class="mascot"`); idx >= 0 {
+	if !strings.Contains(body, `src="data:image/png;base64,`) {
+		t.Errorf("the mascot must be an inline data URI (the page contract: no external assets): %s", body)
+	}
+	if idx := strings.Index(body, `<img class="mascot"`); idx >= 0 {
 		if text := strings.Index(body, "This page is intended for AI agents"); text >= 0 && text < idx {
-			t.Errorf("mascot must sit ABOVE the text block (svg at %d, text at %d)", idx, text)
+			t.Errorf("mascot must sit ABOVE the text block (img at %d, text at %d)", idx, text)
 		}
 	}
 	// The JSON map link is RELATIVE (pass 2: resolves on whatever host

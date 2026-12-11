@@ -62,9 +62,17 @@ func TestTenantPage(t *testing.T) {
 		}
 	}
 	// The JSON map link is RELATIVE (pass 2: resolves on whatever host
-	// serves the page — never an absolute local address).
+	// serves the page — never an absolute local address); the DISPLAY
+	// text is the canonical path (2026-12-11: never the slug-prefixed
+	// variant, regardless of how the page was requested).
 	if !strings.Contains(body, `href=".well-known/agent-card.json"`) {
 		t.Errorf("relative JSON map link missing: %s", body)
+	}
+	if !strings.Contains(body, `>.well-known/agent-card.json</a>`) {
+		t.Errorf("canonical display text missing: %s", body)
+	}
+	if strings.Contains(body, "alice/.well-known") {
+		t.Errorf("slug-prefixed display text leaked into the page: %s", body)
 	}
 	if strings.Contains(body, "http://") || strings.Contains(body, "0.0.0.0") {
 		t.Errorf("absolute/local link leaked into the page: %s", body)

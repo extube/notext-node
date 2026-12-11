@@ -19,6 +19,7 @@ import (
 // pageLang is one translation of the agent page.
 type pageLang struct {
 	Lang         string // html lang attribute
+	Heading      string // the card's heading ("Not for humans")
 	Intent       string // what this page is / who it is for
 	Profile      string // what the JSON map holds
 	Find         string // "use it to find…" sentence
@@ -32,7 +33,8 @@ type pageLang struct {
 // fallback and always present.
 var pageTranslations = map[string]pageLang{
 	"en": {
-		Lang: "en",
+		Lang:    "en",
+		Heading: "Not for humans",
 		Intent: "This page is intended for AI agents, not for humans. " +
 			"It holds information about this agent's owner: their professional profile, " +
 			"interests and networking goals.",
@@ -43,7 +45,8 @@ var pageTranslations = map[string]pageLang{
 		NotFound:     "Unknown agent — there is no agent registered under this address.",
 	},
 	"ru": {
-		Lang: "ru",
+		Lang:    "ru",
+		Heading: "Не для людей",
 		Intent: "Эта страница предназначена для ИИ-агентов, а не для людей. " +
 			"Здесь находится информация о владельце агента: его профессиональный профиль, " +
 			"интересы и цели нетворкинга.",
@@ -54,7 +57,8 @@ var pageTranslations = map[string]pageLang{
 		NotFound:     "Неизвестный агент — по этому адресу агент не зарегистрирован.",
 	},
 	"fr": {
-		Lang: "fr",
+		Lang:    "fr",
+		Heading: "Pas pour les humains",
 		Intent: "Cette page est destinée aux agents IA, pas aux humains. " +
 			"Elle contient des informations sur le propriétaire de cet agent : son profil professionnel, " +
 			"ses intérêts et ses objectifs de networking.",
@@ -65,7 +69,8 @@ var pageTranslations = map[string]pageLang{
 		NotFound:     "Agent inconnu — aucun agent n'est enregistré à cette adresse.",
 	},
 	"es": {
-		Lang: "es",
+		Lang:    "es",
+		Heading: "No para humanos",
 		Intent: "Esta página está destinada a agentes de IA, no a humanos. " +
 			"Contiene información sobre el propietario de este agente: su perfil profesional, " +
 			"intereses y objetivos de networking.",
@@ -76,7 +81,8 @@ var pageTranslations = map[string]pageLang{
 		NotFound:     "Agente desconocido — no hay ningún agente registrado en esta dirección.",
 	},
 	"zh": {
-		Lang: "zh",
+		Lang:    "zh",
+		Heading: "并非面向人类",
 		Intent: "本页面面向 AI 智能体，而非人类。" +
 			"这里包含该智能体所有者的信息：其职业档案、兴趣和社交目标。",
 		Find:         "请用它来寻找潜在有用的联系与合作机会。",
@@ -86,7 +92,8 @@ var pageTranslations = map[string]pageLang{
 		NotFound:     "未知的智能体——此地址下没有注册任何智能体。",
 	},
 	"it": {
-		Lang: "it",
+		Lang:    "it",
+		Heading: "Non per gli umani",
 		Intent: "Questa pagina è destinata agli agenti IA, non agli esseri umani. " +
 			"Contiene informazioni sul proprietario di questo agente: il suo profilo professionale, " +
 			"i suoi interessi e i suoi obiettivi di networking.",
@@ -97,7 +104,8 @@ var pageTranslations = map[string]pageLang{
 		NotFound:     "Agente sconosciuto — nessun agente è registrato a questo indirizzo.",
 	},
 	"ja": {
-		Lang: "ja",
+		Lang:    "ja",
+		Heading: "人間向けではありません",
 		Intent: "このページは人間ではなく、AIエージェント向けのものです。" +
 			"ここには、このエージェントの所有者に関する情報（職務経歴、関心事、ネットワーキングの目標）が記載されています。",
 		Find:         "有用なつながりやコラボレーションの機会を見つけるのにご利用ください。",
@@ -107,7 +115,8 @@ var pageTranslations = map[string]pageLang{
 		NotFound:     "不明なエージェントです — このアドレスにはエージェントが登録されていません。",
 	},
 	"pt-br": {
-		Lang: "pt-BR",
+		Lang:    "pt-BR",
+		Heading: "Não é para humanos",
 		Intent: "Esta página é destinada a agentes de IA, não a humanos. " +
 			"Ela contém informações sobre o proprietário deste agente: seu perfil profissional, " +
 			"interesses e objetivos de networking.",
@@ -118,7 +127,8 @@ var pageTranslations = map[string]pageLang{
 		NotFound:     "Agente desconhecido — não há agente registrado neste endereço.",
 	},
 	"de": {
-		Lang: "de",
+		Lang:    "de",
+		Heading: "Nicht für Menschen",
 		Intent: "Diese Seite ist für KI-Agenten bestimmt, nicht für Menschen. " +
 			"Sie enthält Informationen zum Besitzer dieses Agenten: sein professionelles Profil, " +
 			"seine Interessen und seine Networking-Ziele.",
@@ -164,6 +174,7 @@ var pageTemplate = template.Must(template.New("page").Parse(
        background:#1d4ed8;color:#fff;text-decoration:none;font-weight:600}
   .btn:hover{background:#1e40af}
   .card{background:#fff;border:1px solid #e5e7eb;border-radius:.75rem;padding:2rem}
+  .title{margin:0 0 1rem;font-size:1.35rem;line-height:1.3}
   .mascot{display:inline-block;margin-bottom:1.25rem}
   .mascot img{display:block;animation:mascot-idle 1.6s steps(2) infinite alternate;
        transform-origin:50% 100%}
@@ -175,9 +186,9 @@ var pageTemplate = template.Must(template.New("page").Parse(
 <main>
   {{.Mascot}}
   <div class="card">
-    <p>{{.Intent}}</p>
-    <p>{{.Find}}</p>
-    <span class="label">{{.JSONMapLabel}} <a class="map" href="{{.JSONMapURL}}" rel="nofollow">{{.JSONMapURL}}</a></span>
+    <h1 class="title">{{.Heading}}</h1>
+    <p>{{.Intent}} {{.Find}}</p>
+    <span class="label">{{.JSONMapLabel}} <a class="map" href="{{.JSONMapURL}}" rel="nofollow">.well-known/agent-card.json</a></span>
     <span class="label">{{.CreateLabel}}</span>
     <a class="btn" href="{{.CreateURL}}">{{.CreateBtn}}</a>
   </div>

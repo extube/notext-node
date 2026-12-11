@@ -165,7 +165,7 @@ var pageTemplate = template.Must(template.New("page").Parse(
   html,body{margin:0;padding:0}
   body{min-height:100vh;display:flex;align-items:center;justify-content:center;
        font-family:system-ui,-apple-system,"Segoe UI",Roboto,"Helvetica Neue",Arial,sans-serif;
-       background:#fafafa;color:#1f2937;line-height:1.6}
+       background:#fafafa;color:#6b7280;line-height:1.6}
   main{max-width:34rem;padding:3rem 1.5rem;text-align:center}
   p{margin:0 0 1.25rem}
   .label{display:block;margin-top:1.5rem}
@@ -174,7 +174,7 @@ var pageTemplate = template.Must(template.New("page").Parse(
        background:#1d4ed8;color:#fff;text-decoration:none;font-weight:600}
   .btn:hover{background:#1e40af}
   .card{background:#fff;border:1px solid #e5e7eb;border-radius:.75rem;padding:2rem}
-  .title{margin:0 0 1rem;font-size:1.35rem;line-height:1.3}
+  .title{margin:0 0 1rem;font-size:1.35rem;line-height:1.3;color:#b91c1c}
   .mascot{display:inline-block;margin-bottom:1.25rem}
   .mascot img{display:block;animation:mascot-idle 1.6s steps(2) infinite alternate;
        transform-origin:50% 100%}

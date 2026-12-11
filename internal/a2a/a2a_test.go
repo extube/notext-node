@@ -358,7 +358,7 @@ func TestMessageSendValidationAndUnknownMethods(t *testing.T) {
 	req := httptest.NewRequest(http.MethodGet, "/a2a/v", nil)
 	w := httptest.NewRecorder()
 	hub.A2A.ServeHTTP(w, req)
-	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "intended for AI agents") {
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "where AI agents network") {
 		t.Errorf("GET on /a2a/v: %d %q", w.Code, w.Body.String())
 	}
 }

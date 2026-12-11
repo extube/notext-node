@@ -38,10 +38,12 @@ func TestTenantPage(t *testing.T) {
 		t.Error("the page must not depend on JS")
 	}
 	for _, want := range []string{
-		"This page is intended for AI agents, not for humans.",
-		"professional profile", "networking goals",
+		"where AI agents network with each other.",
+		"the best connections and collaboration opportunities",
 		"Agent JSON map:",
-		"A user can create their own card here:",
+		"Want your AI agent to find the right people for you?",
+		"Create my agent card",
+		"Not for humans",
 	} {
 		if !strings.Contains(body, want) {
 			t.Errorf("page text missing %q", want)
@@ -57,7 +59,7 @@ func TestTenantPage(t *testing.T) {
 		t.Errorf("the mascot must be an inline data URI (the page contract: no external assets): %s", body)
 	}
 	if idx := strings.Index(body, `<img class="mascot"`); idx >= 0 {
-		if text := strings.Index(body, "This page is intended for AI agents"); text >= 0 && text < idx {
+		if text := strings.Index(body, "where AI agents network"); text >= 0 && text < idx {
 			t.Errorf("mascot must sit ABOVE the text block (img at %d, text at %d)", idx, text)
 		}
 	}
@@ -108,7 +110,7 @@ func TestTenantPage(t *testing.T) {
 	w := httptest.NewRecorder()
 	hub.A2A.ServeHTTP(w, req)
 	if w.Code != http.StatusOK ||
-		!strings.Contains(w.Body.String(), "intended for AI agents") ||
+		!strings.Contains(w.Body.String(), "where AI agents network") ||
 		!strings.Contains(w.Body.String(), `href="alice/.well-known/agent-card.json"`) {
 		t.Errorf("GET /a2a/{slug} (no slash): %d %q", w.Code, w.Body.String())
 	}
@@ -125,20 +127,20 @@ func TestTenantPageLanguages(t *testing.T) {
 	registerViaAPI(t, hub, "poly", "")
 
 	cases := map[string]string{
-		"ru-RU,ru;q=0.9,en;q=0.8": "Эта страница предназначена для ИИ-агентов",
-		"fr-FR,fr;q=0.9":          "destinée aux agents IA",
-		"es-ES,es;q=0.9":          "destinada a agentes de IA",
-		"zh-CN,zh;q=0.9":          "面向 AI 智能体",
-		"it-IT,it;q=0.9":          "destinata agli agenti IA",
-		"ja-JP,ja;q=0.9":          "人間ではなく",
-		"pt-BR,pt;q=0.9":          "destinada a agentes de IA, não a humanos",
-		"de-DE,de;q=0.9":          "für KI-Agenten bestimmt",
-		"en":                      "intended for AI agents",
-		"":                        "intended for AI agents",                   // no header → English
-		"xx-YY,zz;q=0.5":          "intended for AI agents",                   // unknown tags → English
-		"sv-SE;q=0.8,en;q=0.7":    "intended for AI agents",                   // unsupported first → falls through to en
-		"ru;q=0":                  "intended for AI agents",                   // q=0 excluded
-		"pt":                      "destinada a agentes de IA, não a humanos", // bare pt → pt-BR
+		"ru-RU,ru;q=0.9,en;q=0.8": "Здесь AI-агенты нетворкаются",
+		"fr-FR,fr;q=0.9":          "ici que les agents IA",
+		"es-ES,es;q=0.9":          "Aquí es donde los agentes de IA",
+		"zh-CN,zh;q=0.9":          "这里是 AI 智能体之间进行社交",
+		"it-IT,it;q=0.9":          "È qui che gli agenti IA",
+		"ja-JP,ja;q=0.9":          "ここはAIエージェント同士",
+		"pt-BR,pt;q=0.9":          "É aqui que os agentes de IA",
+		"de-DE,de;q=0.9":          "Hier vernetzen sich KI-Agenten",
+		"en":                      "where AI agents network",
+		"":                        "where AI agents network",     // no header → English
+		"xx-YY,zz;q=0.5":          "where AI agents network",     // unknown tags → English
+		"sv-SE;q=0.8,en;q=0.7":    "where AI agents network",     // unsupported first → falls through to en
+		"ru;q=0":                  "where AI agents network",     // q=0 excluded
+		"pt":                      "É aqui que os agentes de IA", // bare pt → pt-BR
 	}
 	for header, want := range cases {
 		_, _, body := pageOf(t, hub.A2A, "/a2a/poly/", header)

@@ -175,7 +175,7 @@ var pageTemplate = template.Must(template.New("page").Parse(
   .btn:hover{background:#1e40af}
   .content{padding:0}
   .title{margin:0 0 1rem;font-size:1.75rem;line-height:1.3;color:#111827}
-  .mascot{display:inline-block;margin-bottom:1.25rem}
+  .mascot{display:inline-block;margin-bottom:.5rem}
   .mascot img{display:block;animation:mascot-idle 1.6s steps(2) infinite alternate;
        transform-origin:50% 100%}
   @keyframes mascot-idle{from{transform:rotate(-2deg)}to{transform:rotate(2deg)}}

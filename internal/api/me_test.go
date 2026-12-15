@@ -343,7 +343,7 @@ func TestOwnedAgentLifecycle(t *testing.T) {
 
 	// Another person's agent is invisible: 404, no existence leak.
 	ctx := context.Background()
-	other, err := hub.DB.UpsertUserByGitHubID(ctx, 999, "someone-else", "", "")
+	other, err := hub.DB.UpsertUserByGitHubID(ctx, 999, "someone-else", "", "", db.UserKindGithub)
 	if err != nil {
 		t.Fatal(err)
 	}

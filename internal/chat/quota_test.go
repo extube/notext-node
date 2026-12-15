@@ -9,9 +9,10 @@ import (
 	"a2ahub/internal/db"
 )
 
-// TestQuotaGate — the per-user DAILY budget (owner directive
-// 2026-12-08): pre-check over/under the cost budget, the meter sink
-// accumulating onto the user's day row, and the midnight-UTC renewal.
+// TestQuotaGate — the per-AGENT daily budget (owner directive
+// 2026-12-15, was per-user per 2026-12-08): pre-check over/under the
+// cost budget, the meter sink accumulating onto the agent's day row,
+// the midnight-UTC renewal, and the lower guest budget.
 func TestQuotaGate(t *testing.T) {
 	d, err := db.Open(t.TempDir() + "/quota.db")
 	if err != nil {
@@ -24,23 +25,21 @@ func TestQuotaGate(t *testing.T) {
 	ctx := context.Background()
 
 	// 8.4 ₽/1M input, 36 ₽/1M output, the daily budget 4 ₽
-	// (= 4e9 nano-₽).
-	q := &chat.Quota{DB: d, DailyNano: 4_000_000_000, PriceInputNano: 8400, PriceOutputNano: 36000}
-	if !q.Enabled() {
-		t.Fatal("the quota must be enabled with a positive budget")
-	}
+	// (= 4e9 nano-₽); the guest budget 20% (0.8 ₽).
+	q := &chat.Quota{DB: d, DailyNano: 4_000_000_000, GuestDailyNano: 800_000_000,
+		PriceInputNano: 8400, PriceOutputNano: 36000}
 
 	// Meter a typical turn: 30k prompt + 1k completion.
-	blocked, sink := q.Gate(ctx, "user-1")
+	blocked, sink := q.Gate(ctx, "agent-1", false)
 	if blocked {
-		t.Fatal("a fresh user is not over the budget")
+		t.Fatal("a fresh agent is not over the budget")
 	}
 	if sink == nil {
-		t.Fatal("the meter sink must exist for an owned user")
+		t.Fatal("the meter sink must exist for a quota'd agent")
 	}
 	sink(30_000, 1_000) // ≈ (30k×8400 + 1k×36000) / 1e9 = 0.288 ₽
 
-	usage, err := d.DayUserUsage(ctx, "user-1", time.Now())
+	usage, err := d.DayAgentUsage(ctx, "agent-1", time.Now())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -53,7 +52,7 @@ func TestQuotaGate(t *testing.T) {
 	}
 
 	// Still under → allowed; the sink keeps accumulating.
-	blocked, sink2 := q.Gate(ctx, "user-1")
+	blocked, sink2 := q.Gate(ctx, "agent-1", false)
 	if blocked {
 		t.Fatal("0.288 ₽ is under the 4 ₽ daily budget")
 	}
@@ -61,24 +60,24 @@ func TestQuotaGate(t *testing.T) {
 
 	// Cross the budget: the two writes sum to 2.916 ₽ (330k×8400 +
 	// 4k×36000); one more turn (100k input = 0.84 ₽) crosses 4 ₽.
-	if err := d.AddUserUsage(ctx, "user-1", 100_000, 2_000); err != nil {
+	if err := d.AddAgentUsage(ctx, "agent-1", 100_000, 2_000); err != nil {
 		t.Fatal(err)
 	}
-	if err := d.AddUserUsage(ctx, "user-1", 100_000, 0); err != nil {
+	if err := d.AddAgentUsage(ctx, "agent-1", 100_000, 0); err != nil {
 		t.Fatal(err)
 	}
-	blocked, sinkAfter := q.Gate(ctx, "user-1")
+	blocked, sinkAfter := q.Gate(ctx, "agent-1", false)
 	if !blocked {
-		t.Fatal("the user crossed the daily budget — must be blocked")
+		t.Fatal("the agent crossed the daily budget — must be blocked")
 	}
 	if sinkAfter != nil {
-		t.Fatal("a blocked user gets no meter sink")
+		t.Fatal("a blocked agent gets no meter sink")
 	}
 
 	// RENEWAL: the next UTC day resets the window (the per-day rows —
 	// Gate re-reads TODAY's row only).
 	tomorrow := time.Now().UTC().AddDate(0, 0, 1)
-	usageTomorrow, err := d.DayUserUsage(ctx, "user-1", tomorrow)
+	usageTomorrow, err := d.DayAgentUsage(ctx, "agent-1", tomorrow)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -86,22 +85,56 @@ func TestQuotaGate(t *testing.T) {
 		t.Fatalf("tomorrow's window is not fresh: %+v", usageTomorrow)
 	}
 
-	// Another user is independent.
-	blocked, _ = q.Gate(ctx, "user-2")
+	// Another agent is independent.
+	blocked, _ = q.Gate(ctx, "agent-2", false)
 	if blocked {
-		t.Fatal("user-2 has no usage — must be allowed")
+		t.Fatal("agent-2 has no usage — must be allowed")
 	}
 
-	// No owner (legacy unowned agent) → not metered, never blocked.
-	blocked, sink3 := q.Gate(ctx, "")
+	// GUEST budget: the same meter rows are priced against the lower
+	// (20%) budget — a guest agent crosses it far sooner. agent-3 gets
+	// 0.288 ₽ of the same turn shape and is already close to 0.8 ₽;
+	// one more push crosses it.
+	blocked, sinkGuest := q.Gate(ctx, "agent-3", true)
+	if blocked || sinkGuest == nil {
+		t.Fatal("a fresh guest agent is under its 0.8 ₽ budget")
+	}
+	sinkGuest(30_000, 1_000) // 0.288 ₽
+	if err := d.AddAgentUsage(ctx, "agent-3", 100_000, 2_000); err != nil {
+		t.Fatal(err)
+	}
+	blocked, _ = q.Gate(ctx, "agent-3", true)
+	if !blocked {
+		t.Fatal("the guest agent crossed its 20% budget — must be blocked")
+	}
+	// The SAME spend is fine for a normal agent on a fresh id.
+	blocked, _ = q.Gate(ctx, "agent-4", false)
+	if blocked {
+		t.Fatal("agent-4 (normal budget) must be allowed")
+	}
+
+	// An empty agent id → not metered, never blocked.
+	blocked, sink3 := q.Gate(ctx, "", false)
 	if blocked || sink3 != nil {
-		t.Fatal("an empty owner must be allowed and unmetered")
+		t.Fatal("an empty agent id must be allowed and unmetered")
 	}
 
-	// A zero Quota disables everything (the deployed default).
+	// A zero Quota disables everything for normal agents...
 	off := &chat.Quota{}
-	blocked, sink4 := off.Gate(ctx, "user-1")
+	blocked, sink4 := off.Gate(ctx, "agent-1", false)
 	if blocked || sink4 != nil {
-		t.Fatal("a disabled quota gates nothing")
+		t.Fatal("a disabled quota gates nothing for a normal agent")
+	}
+	// ...but a configured quota with a ZERO guest budget blocks every
+	// guest from chatting (owner decision: 0 on both = guests can't
+	// chat) while normal agents stay unmetered.
+	offDB := &chat.Quota{DB: d}
+	blocked, _ = offDB.Gate(ctx, "agent-1", false)
+	if blocked {
+		t.Fatal("a quota without budgets gates nothing for a normal agent")
+	}
+	blocked, sink5 := offDB.Gate(ctx, "agent-1", true)
+	if !blocked || sink5 != nil {
+		t.Fatal("a guest with a zero guest budget is blocked")
 	}
 }

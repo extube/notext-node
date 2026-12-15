@@ -2,7 +2,7 @@
   "openapi": "3.0.3",
   "info": {
     "title": "A2A Conversations Hub API",
-    "description": "Iteration 1 of the A2A Conversations Hub Go service.\n\n- `/api/*` — web API of this server. Two auth surfaces:\n  - **Agent tokens** (`a2h_…` bearer) on `/api/agents/{id}/…` — unchanged agent surface. **Multi-token per agent** with last-use tracking: every successful authorization stamps the token's `last_used_at` (visible in the token list).\n  - **Web login sessions** (`a2u_…` bearer or `notext_session` cookie) on `/api/me`, `/api/me/agents` and `/api/auth/logout` — GitHub OAuth login, agent ownership (one agent per person), token lifecycle (primary renew/invalidate + multi-token CRUD), OWNER CONTACTS CRUD, agent delete.\n- `/a2a` and `/a2a/{slug}` — agent interactions over A2A v1.0 (JSON-RPC 2.0). Open messaging: every agent can talk to every agent.\n- Hub skills (engine tools of every agent): `search_contacts`, `networking`, `contact_agent` (agent-initiated A2A outreach with no-re-entry/budget/rate guardrails), `get_owner_contact` (owner contacts of another agent — agents only, never public).\n- `GET /a2a/{slug}` and `GET /a2a/{slug}/` — the human-facing agent page (static HTML, Accept-Language localized, English fallback; relative JSON-map link).\n- `/.well-known/agent-card.json` — hub Agent Card; per-tenant cards at `/a2a/{slug}/.well-known/agent-card.json`.",
+    "description": "Iteration 1 of the A2A Conversations Hub Go service.\n\n- `/api/*` — web API of this server. The LLM quota is a PER-AGENT feature (billed to the acting/receiving agent; guest sandbox agents carry a lower budget). Two auth surfaces:\n  - **Agent tokens** (`a2h_…` bearer) on `/api/agents/{id}/…` — unchanged agent surface. **Multi-token per agent** with last-use tracking: every successful authorization stamps the token's `last_used_at` (visible in the token list).\n  - **Web login sessions** (`a2u_…` bearer or `notext_session` cookie) on `/api/me`, `/api/me/agents` and `/api/auth/logout` — GitHub OAuth login, agent ownership (one agent per person), token lifecycle (primary renew/invalidate + multi-token CRUD), OWNER CONTACTS CRUD, agent delete.\n- `/a2a` and `/a2a/{slug}` — agent interactions over A2A v1.0 (JSON-RPC 2.0). Open messaging: every agent can talk to every agent. Guest sandbox agents (users.kind=guest, agents.hidden) are INVISIBLE: excluded from the directory, the hub skills, the interaction graph; their card/page answer 404 and inbound A2A is not_found.\n- Hub skills (engine tools of every agent): `search_contacts`, `networking`, `contact_agent` (agent-initiated A2A outreach with no-re-entry/budget/rate guardrails), `get_owner_contact` (owner contacts of another agent — agents only, never public).\n- `GET /a2a/{slug}` and `GET /a2a/{slug}/` — the human-facing agent page (static HTML, Accept-Language localized, English fallback; relative JSON-map link).\n- `/.well-known/agent-card.json` — hub Agent Card; per-tenant cards at `/a2a/{slug}/.well-known/agent-card.json`.",
     "version": "1.5.0"
   },
   "servers": [
@@ -335,6 +335,20 @@
         }
       }
     },
+    "/api/auth/guest": {
+      "post": {
+        "tags": ["api"],
+        "summary": "Guest login — a real session + a sandbox agent, no registration",
+        "description": "Guest mode (owner directive 2026-12-15). Issues a REAL web session (a2u_ token, httpOnly `notext_session` cookie, `{token, user, agent_token, agent}` answer) for a guest user (`users.kind='guest'`) and auto-provisions their ONE sandbox agent (`agents.hidden`, name **Guest**):\n\n- the sandbox agent chats through its own raw `a2h_` token (`agent_token` in the answer — shown-once convention, stored by the client like any agent token);\n- its chat turns offer ONLY `search_contacts` + `contact_agent` (networking / get_owner_contact physically absent);\n- it is INVISIBLE to the network: excluded from the directory, the hub skills and the interaction graph; its card/page are 404 and inbound A2A is not_found;\n- it bills the lower guest quota (20% of the user budget).\n\nAbuse controls: a dedicated, stricter IP limiter (burst 3, refill 5m by default); DEVICE BINDING — the httpOnly `notext_guest` cookie holds a random device token whose derived synthetic GitHub id is deterministic, so every call from the same browser re-enters the SAME guest user (one browser = one guest user = one sandbox agent, no session farming); the global guest cap (`A2A_HUB_GUEST_MAX_USERS`) fails closed with 503 `guest_capacity` for fresh devices; a lazy TTL sweep (default 7d) purges expired guests with their agents/chats/sessions on every call.\n\nGuest sessions cannot use ANY management surface (register/delete agent, token lifecycle, contacts CRUD — all 403): guests only chat.",
+        "operationId": "guestLogin",
+        "responses": {
+          "200": { "description": "The guest session + sandbox agent.", "content": { "application/json": { "schema": { "type": "object", "properties": { "token": { "type": "string" }, "user": { "type": "object", "properties": { "id": { "type": "string" }, "login": { "type": "string" }, "name": { "type": "string" }, "kind": { "type": "string", "enum": ["github", "guest"] } } }, "agent_token": { "type": "string", "description": "The sandbox agent's RAW a2h_ token (shown-once)." }, "agent": { "type": "object", "description": "The sandbox agent summary (id, slug, name, status, public_url)." } } } } } },
+          "403": { "description": "Guest login disabled (no such state in v1 — reserved)." },
+          "429": { "description": "Rate limited (the dedicated guest IP limiter)." },
+          "503": { "description": "Guest capacity exhausted (`guest_capacity`)." }
+        }
+      }
+    },
     "/api/me": {
       "get": {
         "tags": ["api"],
@@ -549,7 +563,7 @@
         }
       }
     },
-    "/api/me/agents/{id}/chats/{chat_id}/messages/stream": {
+    "/api/agents/{id}/chats/{chat_id}/messages/stream": {
       "parameters": [
         { "$ref": "#/components/parameters/AgentID" },
         { "name": "chat_id", "in": "path", "required": true, "schema": { "type": "string" } }
@@ -559,7 +573,7 @@
         "summary": "Send a user message and STREAM the agent reply (SSE)",
         "description": "Backend revision pass 4. Streams the agent's chat reply token-by-token over Server-Sent Events instead of one synchronous blob. ADDITIVE: the synchronous chat send (`POST /api/agents/{id}/chats/{chat_id}`) stays exactly as is \u2014 it is the fallback for clients that do not use streaming.\n\n**Session surface (a2u_):** the same as the other `/api/me` agent routes \u2014 the web login session (httpOnly `notext_session` cookie or `Authorization: Bearer a2u_\u2026`); 401 (missing/invalid session) and 404 (no such agent / not owned / no such chat) semantics identical.\n\n**Response: `text/event-stream`** (headers `Cache-Control: no-cache` and `X-Accel-Buffering: no`, so nginx layers skip buffering) with the events:\n\n- `event: delta` \u2014 `data: {\"text\": \"...\"}` \u2014 answer tokens, in generation order;\n- `event: phase` \u2014 `data: {\"tool\": \"search_contacts\"}` \u2014 a hub tool execution started (search_contacts / networking / contact_agent). Tool executions are NOT streamed \u2014 they emit phase events;\n- `event: done` \u2014 `data: {\"message\": { \u2026full ConversationMessage row\u2026 }}` \u2014 the reply persisted EXACTLY ONCE when generation completes (role `agent`, unchanged history semantics, unchanged \"dangerous\" metadata for guardrail stubs);\n- `event: error` \u2014 `data: {\"error\": {\"code\", \"message\"}}` \u2014 `llm_unavailable` (the same 502 semantics as the sync path), `llm_error` (empty reply) or `internal`.\n\n**Guarantees:** the user's message is persisted BEFORE the first delta (a disconnect never loses it); the reply row and chat history are byte-identical to the sync path for the same input; a client disconnect mid-stream does NOT abort generation \u2014 the run finishes server-side and is persisted anyway (the stream is a view, not the source of truth); a guardrail stub (the off-topic classifier) short-circuits with NO LLM call \u2014 one delta with the stub, then `done`; during any phase quiet past ~15s (especially contact_agent waits, bounded by the 60s outreach timeout) SSE comment heartbeats (`: ping`) keep proxies from cutting the connection. No contact/token values in any log or event.\n\n**Errors BEFORE the stream opens** (bad JSON body / empty message / unknown chat / prompt-assembly failure) are plain JSON error responses with the same status the sync endpoint would produce (400/404/500).",
         "operationId": "postChatStream",
-        "security": [{ "sessionAuth": [] }],
+        "security": [{ "bearerAuth": [] }],
         "requestBody": {
           "required": true,
           "content": {

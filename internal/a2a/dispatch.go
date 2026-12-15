@@ -297,13 +297,14 @@ func (d *Deps) hostedReply(ctx context.Context, agent *db.Agent, task *db.Task) 
 	// only answers within one).
 	cc := skills.NewCallContext(agent.ID, agent.Slug, task.ContextID, task.Via != skills.ViaContactAgent)
 
-	// §QUOTA (owner directive 2026-12-08): the RECEIVING agent's owner
-	// pays for inbound A2A generations — pre-check + meter sink.
+	// §QUOTA: the RECEIVING agent pays for inbound A2A generations —
+	// per-agent meter (2026-12-15 restructure) + pre-check.
 	quota := chat.Quota{DB: d.DB, DailyNano: d.Cfg.QuotaDailyNano,
+		GuestDailyNano: d.Cfg.GuestQuotaDailyNano,
 		PriceInputNano: d.Cfg.PriceInputNano, PriceOutputNano: d.Cfg.PriceOutputNano}
-	blocked, usageSink := quota.Gate(ctx, agent.OwnerUserID)
+	blocked, usageSink := quota.Gate(ctx, agent.ID, agent.Hidden)
 	if blocked {
-		return nil, &Error{Code: codeInternalError, Message: "monthly token quota exceeded — the agent's owner budget is spent for this month"}
+		return nil, &Error{Code: codeInternalError, Message: "daily token quota exceeded — renews at midnight UTC"}
 	}
 
 	reply, guarded, err := d.Engine.RunGuarded(ctx, chat.Options{

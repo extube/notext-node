@@ -143,7 +143,7 @@ func (d *Deps) githubCallback(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Upsert the user, mint the session, set the cookie, answer JSON.
-	user, err := d.DB.UpsertUserByGitHubID(r.Context(), ghUser.ID, ghUser.Login, ghUser.Name, ghUser.AvatarURL)
+	user, err := d.DB.UpsertUserByGitHubID(r.Context(), ghUser.ID, ghUser.Login, ghUser.Name, ghUser.AvatarURL, db.UserKindGithub)
 	if err != nil {
 		slog.Error("api: user upsert failed", slog.Any("err", err))
 		writeErr(w, http.StatusInternalServerError, "internal", "login failed")

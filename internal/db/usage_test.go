@@ -8,10 +8,10 @@ import (
 	"a2ahub/internal/db"
 )
 
-// TestUserUsageMeter — the user_token_usage table (migration 0005):
+// TestAgentUsageMeter — the agent_token_usage table (migration 0006, re-keyed from the per-user meter — 2026-12-15):
 // day-row accumulation, the day-window summing (the quota renews at
 // midnight UTC — tomorrow's row is fresh), and the zero-sink no-op.
-func TestUserUsageMeter(t *testing.T) {
+func TestAgentUsageMeter(t *testing.T) {
 	d, err := db.Open(t.TempDir() + "/usage.db")
 	if err != nil {
 		t.Fatal(err)
@@ -24,11 +24,11 @@ func TestUserUsageMeter(t *testing.T) {
 
 	// Three writes land on the SAME day row (accumulation, not rows).
 	for _, run := range [][2]int64{{30_000, 1_000}, {300_000, 3_000}, {5, 7}} {
-		if err := d.AddUserUsage(ctx, "u1", run[0], run[1]); err != nil {
+		if err := d.AddAgentUsage(ctx, "a1", run[0], run[1]); err != nil {
 			t.Fatal(err)
 		}
 	}
-	usage, err := d.DayUserUsage(ctx, "u1", time.Now())
+	usage, err := d.DayAgentUsage(ctx, "a1", time.Now())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -36,27 +36,27 @@ func TestUserUsageMeter(t *testing.T) {
 		t.Fatalf("day usage = %+v", usage)
 	}
 
-	// A second user is independent.
-	if err := d.AddUserUsage(ctx, "u2", 10, 10); err != nil {
+	// A second agent is independent.
+	if err := d.AddAgentUsage(ctx, "a2", 10, 10); err != nil {
 		t.Fatal(err)
 	}
-	usage2, err := d.DayUserUsage(ctx, "u2", time.Now())
+	usage2, err := d.DayAgentUsage(ctx, "a2", time.Now())
 	if err != nil {
 		t.Fatal(err)
 	}
 	if usage2.PromptTokens != 10 {
-		t.Fatalf("user-2 usage = %+v", usage2)
+		t.Fatalf("agent-2 usage = %+v", usage2)
 	}
 
 	// YESTERDAY's row is excluded from TODAY's window: the quota renews
 	// at midnight UTC — a new day starts a fresh row.
 	yesterday := time.Now().UTC().AddDate(0, 0, -1).Format("2006-01-02")
-	if _, err := d.ExecContext(ctx, `INSERT INTO user_token_usage
-		(user_id, day, prompt_tokens, completion_tokens, updated_at)
-		VALUES ('u1', ?, 1000000, 0, ?)`, yesterday, time.Now().UTC().Format(time.RFC3339)); err != nil {
+	if _, err := d.ExecContext(ctx, `INSERT INTO agent_token_usage
+		(agent_id, day, prompt_tokens, completion_tokens, updated_at)
+		VALUES ('a1', ?, 1000000, 0, ?)`, yesterday, time.Now().UTC().Format(time.RFC3339)); err != nil {
 		t.Fatal(err)
 	}
-	usage, err = d.DayUserUsage(ctx, "u1", time.Now())
+	usage, err = d.DayAgentUsage(ctx, "a1", time.Now())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -64,7 +64,7 @@ func TestUserUsageMeter(t *testing.T) {
 		t.Fatalf("yesterday leaked into today's window: %+v", usage)
 	}
 	// ...and tomorrow's window is fresh even before any write.
-	tomorrow, err := d.DayUserUsage(ctx, "u1", time.Now().UTC().AddDate(0, 0, 1))
+	tomorrow, err := d.DayAgentUsage(ctx, "a1", time.Now().UTC().AddDate(0, 0, 1))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -73,10 +73,10 @@ func TestUserUsageMeter(t *testing.T) {
 	}
 
 	// Zero-token writes are no-ops (no rows).
-	if err := d.AddUserUsage(ctx, "u3", 0, 0); err != nil {
+	if err := d.AddAgentUsage(ctx, "a3", 0, 0); err != nil {
 		t.Fatal(err)
 	}
-	usage3, err := d.DayUserUsage(ctx, "u3", time.Now())
+	usage3, err := d.DayAgentUsage(ctx, "a3", time.Now())
 	if err != nil {
 		t.Fatal(err)
 	}

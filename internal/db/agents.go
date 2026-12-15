@@ -24,6 +24,7 @@ type Agent struct {
 	Status          string    `json:"status"`
 	URLMode         string    `json:"url_mode"`
 	OwnerUserID     string    `json:"-"` // users.id; "" = legacy unowned agent
+	Hidden          bool      `json:"-"` // guest sandbox agents: invisible to the directory, the hub skills and inbound A2A
 	CreatedAt       time.Time `json:"created_at"`
 	UpdatedAt       time.Time `json:"updated_at"`
 }
@@ -60,10 +61,10 @@ func (d *DB) RegisterAgent(a *Agent, skills []AgentSkill, files []AgentFile) err
 
 	now := nowUTC()
 	if _, err := tx.Exec(`INSERT INTO agents
-(id, slug, name, description, backend_url, token_hash, primary_language, status, url_mode, owner_user_id, created_at, updated_at)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+(id, slug, name, description, backend_url, token_hash, primary_language, status, url_mode, owner_user_id, hidden, created_at, updated_at)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		a.ID, a.Slug, a.Name, a.Description, a.BackendURL, a.TokenHash,
-		a.PrimaryLanguage, a.Status, a.URLMode, nullOwner(a.OwnerUserID), now, now); err != nil {
+		a.PrimaryLanguage, a.Status, a.URLMode, nullOwner(a.OwnerUserID), boolInt(a.Hidden), now, now); err != nil {
 		if strings.Contains(err.Error(), "UNIQUE") {
 			return ErrConflict
 		}
@@ -93,7 +94,7 @@ VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 }
 
 const agentCols = `id, slug, name, description, backend_url, token_hash,
-primary_language, status, url_mode, owner_user_id, created_at, updated_at`
+primary_language, status, url_mode, owner_user_id, hidden, created_at, updated_at`
 
 func nullOwner(id string) any {
 	if id == "" {
@@ -102,15 +103,25 @@ func nullOwner(id string) any {
 	return id
 }
 
+// boolInt maps false/true onto the agents.hidden integer column.
+func boolInt(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
+}
+
 func scanAgent(row interface{ Scan(...any) error }) (*Agent, error) {
 	var a Agent
 	var createdAt, updatedAt string
 	var owner sql.NullString
+	var hidden int
 	if err := row.Scan(&a.ID, &a.Slug, &a.Name, &a.Description, &a.BackendURL,
-		&a.TokenHash, &a.PrimaryLanguage, &a.Status, &a.URLMode, &owner, &createdAt, &updatedAt); err != nil {
+		&a.TokenHash, &a.PrimaryLanguage, &a.Status, &a.URLMode, &owner, &hidden, &createdAt, &updatedAt); err != nil {
 		return nil, err
 	}
 	a.OwnerUserID = owner.String
+	a.Hidden = hidden != 0
 	a.CreatedAt = parseTime(createdAt)
 	a.UpdatedAt = parseTime(updatedAt)
 	return &a, nil
@@ -146,9 +157,10 @@ WHERE id = (SELECT agent_id FROM agent_tokens WHERE token_hash = ?)`, tokenHash)
 }
 
 // ListAgents returns all agents, newest first (public directory).
+// Hidden (guest sandbox) agents are excluded.
 func (d *DB) ListAgents(ctx context.Context) ([]Agent, error) {
 	rows, err := d.QueryContext(ctx,
-		`SELECT `+agentCols+` FROM agents ORDER BY created_at DESC, id DESC`)
+		`SELECT `+agentCols+` FROM agents WHERE hidden = 0 ORDER BY created_at DESC, id DESC`)
 	if err != nil {
 		return nil, fmt.Errorf("db: list agents: %w", err)
 	}
@@ -211,10 +223,13 @@ type AgentSummary struct {
 	Name        string `json:"name"`
 	Description string `json:"description"`
 	Status      string `json:"status"`
-} // ListAgentSummaries returns all active agents for directory lookups.
+} // ListAgentSummaries returns all active agents for directory lookups
+// (the hub skills: search_contacts, networking, the empty-search
+// fallback). Hidden (guest sandbox) agents are excluded — they are
+// invisible to other agents' searching and bonding.
 func (d *DB) ListAgentSummaries(ctx context.Context) ([]AgentSummary, error) {
 	rows, err := d.QueryContext(ctx,
-		`SELECT id, slug, name, description, status FROM agents ORDER BY name`)
+		`SELECT id, slug, name, description, status FROM agents WHERE hidden = 0 ORDER BY name`)
 	if err != nil {
 		return nil, fmt.Errorf("db: list agent summaries: %w", err)
 	}

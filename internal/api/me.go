@@ -16,12 +16,18 @@ import (
 	"a2ahub/internal/templates"
 )
 
-// userSummary is the public shape of the logged-in person.
+// userSummary is the public shape of the logged-in person. kind lets
+// the front-end branch guest UI states ('github' | 'guest').
 type userSummary struct {
 	ID        string `json:"id"`
 	Login     string `json:"login"`
 	Name      string `json:"name"`
 	AvatarURL string `json:"avatar_url"`
+	Kind      string `json:"kind"`
+}
+
+func summarizeUser(u *db.User) userSummary {
+	return userSummary{ID: u.ID, Login: u.Login, Name: u.Name, AvatarURL: u.AvatarURL, Kind: u.Kind}
 }
 
 // agentSummary is the directory-style agent entry with the canonical
@@ -55,11 +61,30 @@ func (d *Deps) requireUser(w http.ResponseWriter, r *http.Request) *db.User {
 	return user
 }
 
+// rejectGuest denies a management operation to a guest session
+// (owner directive 2026-12-15): guests own exactly one hidden sandbox
+// agent and chat with it — every management surface is 403. Returns
+// true (and writes the response) when the user IS a guest.
+func (d *Deps) rejectGuest(w http.ResponseWriter, user *db.User) bool {
+	if user != nil && user.Kind == db.UserKindGuest {
+		writeErr(w, http.StatusForbidden, "forbidden",
+			"guest accounts cannot manage agents — sign in with GitHub for a real account")
+		return true
+	}
+	return false
+}
+
 // ownedAgent loads the path {id} agent and checks it belongs to the
-// session user. 404 on mismatch — ownership is not leaked.
+// session user. 404 on mismatch — ownership is not leaked. Guest
+// sessions are rejected here (403): every handler that resolves an
+// owned agent is a management surface (owner directive 2026-12-15 —
+// guests only chat with their sandbox agent's own a2h_ token).
 func (d *Deps) ownedAgent(w http.ResponseWriter, r *http.Request) *db.Agent {
 	user := d.requireUser(w, r)
 	if user == nil {
+		return nil
+	}
+	if d.rejectGuest(w, user) {
 		return nil
 	}
 	agent, err := d.DB.GetAgentByID(r.Context(), r.PathValue("id"))
@@ -87,32 +112,51 @@ func (d *Deps) getMe(w http.ResponseWriter, r *http.Request) {
 		out = append(out, summarize(&agents[i], d.Cfg.InteractionURL(agents[i].Slug)))
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"user":   userSummary{ID: user.ID, Login: user.Login, Name: user.Name, AvatarURL: user.AvatarURL},
+		"user":   summarizeUser(user),
 		"agents": out,
-		// §QUOTA (owner directive 2026-12-08): the TODAY usage + the daily
-		// budget — the chat header's burned-limit progress bar. nil when
-		// the quota is disabled (the front-end hides the bar).
-		"usage": d.todayUsage(r.Context(), user.ID),
+		// §QUOTA: the TODAY usage + the daily budget — the chat
+		// header's burned-limit progress bar. nil when the quota is
+		// disabled (the front-end hides the bar). Per-agent meter
+		// (2026-12-15): the sum over the user's owned agents; a guest
+		// reads their sandbox agent's 20% budget.
+		"usage": d.todayUsage(r.Context(), user),
 	})
 }
 
 // todayUsage builds the quota usage block of GET /api/me (nil when the
 // quota is disabled or the meter read fails — best-effort, the payload
-// never blocks).
-func (d *Deps) todayUsage(ctx context.Context, userID string) map[string]any {
-	if d.Cfg.QuotaDailyNano <= 0 {
+// never blocks). Per-agent meter (2026-12-15): the tokens are summed
+// over the user's owned agents; the budget is the guest budget when
+// the user is a guest.
+func (d *Deps) todayUsage(ctx context.Context, user *db.User) map[string]any {
+	guest := user.Kind == db.UserKindGuest
+	limit := d.Cfg.QuotaDailyNano
+	if guest {
+		limit = d.Cfg.GuestQuotaDailyNano
+	}
+	if limit <= 0 {
 		return nil
 	}
-	usage, err := d.DB.DayUserUsage(ctx, userID, time.Now())
+	agents, err := d.DB.ListAgentIDsByOwner(ctx, user.ID)
 	if err != nil {
 		slog.Warn("api: today usage read failed", slog.Any("err", err))
 		return nil
 	}
+	var prompt, completion int64
+	for _, agentID := range agents {
+		usage, err := d.DB.DayAgentUsage(ctx, agentID, time.Now())
+		if err != nil {
+			slog.Warn("api: today usage read failed", slog.Any("err", err))
+			return nil
+		}
+		prompt += usage.PromptTokens
+		completion += usage.CompletionTokens
+	}
 	return map[string]any{
-		"prompt_tokens":     usage.PromptTokens,
-		"completion_tokens": usage.CompletionTokens,
-		"cost_nano":         db.UsageCostNano(usage.PromptTokens, usage.CompletionTokens, d.Cfg.PriceInputNano, d.Cfg.PriceOutputNano),
-		"limit_nano":        d.Cfg.QuotaDailyNano,
+		"prompt_tokens":     prompt,
+		"completion_tokens": completion,
+		"cost_nano":         db.UsageCostNano(prompt, completion, d.Cfg.PriceInputNano, d.Cfg.PriceOutputNano),
+		"limit_nano":        limit,
 	}
 }
 
@@ -235,6 +279,9 @@ func (d *Deps) rejectBadSlug(w http.ResponseWriter, r *http.Request, slug string
 func (d *Deps) registerMyAgent(w http.ResponseWriter, r *http.Request) {
 	user := d.requireUser(w, r)
 	if user == nil {
+		return
+	}
+	if d.rejectGuest(w, user) {
 		return
 	}
 	// The one-agent-per-person rule.

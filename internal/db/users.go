@@ -9,13 +9,16 @@ import (
 	"time"
 )
 
-// User is one authenticated person (GitHub identity).
+// User is one authenticated person (GitHub identity, or a guest —
+// kind 'guest', owner directive 2026-12-15; guests own exactly one
+// hidden sandbox agent and cannot manage anything).
 type User struct {
 	ID        string    `json:"id"`
 	GitHubID  int64     `json:"github_id"`
 	Login     string    `json:"login"`
 	Name      string    `json:"name"`
 	AvatarURL string    `json:"avatar_url"`
+	Kind      string    `json:"kind"` // 'github' | 'guest'
 	CreatedAt time.Time `json:"created_at"`
 }
 
@@ -26,12 +29,18 @@ type Session struct {
 	ExpiresAt time.Time
 }
 
-const userCols = `id, github_id, login, name, avatar_url, created_at`
+// User kinds.
+const (
+	UserKindGithub = "github"
+	UserKindGuest  = "guest"
+)
+
+const userCols = `id, github_id, login, name, avatar_url, kind, created_at`
 
 func scanUser(row interface{ Scan(...any) error }) (*User, error) {
 	var u User
 	var createdAt string
-	if err := row.Scan(&u.ID, &u.GitHubID, &u.Login, &u.Name, &u.AvatarURL, &createdAt); err != nil {
+	if err := row.Scan(&u.ID, &u.GitHubID, &u.Login, &u.Name, &u.AvatarURL, &u.Kind, &createdAt); err != nil {
 		return nil, err
 	}
 	u.CreatedAt = parseTime(createdAt)
@@ -39,12 +48,14 @@ func scanUser(row interface{ Scan(...any) error }) (*User, error) {
 }
 
 // UpsertUserByGitHubID inserts or refreshes a user by their GitHub id
-// (login/name/avatar_url are updated on every login) and returns the row.
-func (d *DB) UpsertUserByGitHubID(ctx context.Context, githubID int64, login, name, avatarURL string) (*User, error) {
-	if _, err := d.ExecContext(ctx, `INSERT INTO users (id, github_id, login, name, avatar_url, created_at)
-VALUES (?, ?, ?, ?, ?, ?)
+// (login/name/avatar_url are updated on every login) and returns the
+// row. kind is written on INSERT only — an existing row never flips
+// kind (a guest stays a guest across re-upserts).
+func (d *DB) UpsertUserByGitHubID(ctx context.Context, githubID int64, login, name, avatarURL, kind string) (*User, error) {
+	if _, err := d.ExecContext(ctx, `INSERT INTO users (id, github_id, login, name, avatar_url, kind, created_at)
+VALUES (?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT(github_id) DO UPDATE SET login = excluded.login, name = excluded.name, avatar_url = excluded.avatar_url`,
-		NewUUID(), githubID, login, name, avatarURL, nowUTC()); err != nil {
+		NewUUID(), githubID, login, name, avatarURL, kind, nowUTC()); err != nil {
 		return nil, fmt.Errorf("db: upsert user: %w", err)
 	}
 	u, err := scanUser(d.QueryRowContext(ctx,
@@ -54,6 +65,20 @@ ON CONFLICT(github_id) DO UPDATE SET login = excluded.login, name = excluded.nam
 	}
 	if err != nil {
 		return nil, fmt.Errorf("db: load user: %w", err)
+	}
+	return u, nil
+}
+
+// GetUserByGitHubID returns one user by their GitHub id (the guest
+// endpoint uses it to tell a KNOWN device — its derived user row
+// already exists — from a fresh one; the cap applies to fresh only).
+func (d *DB) GetUserByGitHubID(ctx context.Context, githubID int64) (*User, error) {
+	u, err := scanUser(d.QueryRowContext(ctx, `SELECT `+userCols+` FROM users WHERE github_id = ?`, githubID))
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, fmt.Errorf("db: get user by github id: %w", err)
 	}
 	return u, nil
 }
@@ -124,6 +149,58 @@ func (d *DB) DeleteExpiredSessions(ctx context.Context) error {
 	return nil
 }
 
+// CountUsersByKind counts the users of one kind ('github' | 'guest') —
+// the global guest cap of the guest endpoint reads it with
+// kind='guest'.
+func (d *DB) CountUsersByKind(ctx context.Context, kind string) (int, error) {
+	var n int
+	if err := d.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM users WHERE kind = ?`, kind).Scan(&n); err != nil {
+		return 0, fmt.Errorf("db: count users by kind: %w", err)
+	}
+	return n, nil
+}
+
+// ListGuestUserIDs returns the ids of the guest users created before
+// `cutoff` (the TTL sweep candidates).
+func (d *DB) ListGuestUserIDs(ctx context.Context, cutoff time.Time) ([]string, error) {
+	rows, err := d.QueryContext(ctx,
+		`SELECT id FROM users WHERE kind = ? AND created_at < ?`,
+		UserKindGuest, cutoff.UTC().Format(time.RFC3339))
+	if err != nil {
+		return nil, fmt.Errorf("db: list guest users: %w", err)
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, fmt.Errorf("db: scan guest user: %w", err)
+		}
+		out = append(out, id)
+	}
+	return out, rows.Err()
+}
+
+// ListAgentIDsByOwner returns the ids of the agents owned by one user.
+func (d *DB) ListAgentIDsByOwner(ctx context.Context, ownerUserID string) ([]string, error) {
+	rows, err := d.QueryContext(ctx,
+		`SELECT id FROM agents WHERE owner_user_id = ?`, ownerUserID)
+	if err != nil {
+		return nil, fmt.Errorf("db: list agent ids by owner: %w", err)
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, fmt.Errorf("db: scan agent id: %w", err)
+		}
+		out = append(out, id)
+	}
+	return out, rows.Err()
+}
+
 // --- hub statistics ---
 
 // HubCounts are the public landing numbers.
@@ -163,13 +240,15 @@ type InteractionNode struct {
 
 // ListInteractionEdges aggregates A2A tasks by (declared sender, recipient).
 // Tasks without a known sender are not attributed to any edge.
+// Hidden (guest sandbox) agents are excluded on both sides — they are
+// invisible to the public interaction graph.
 func (d *DB) ListInteractionEdges(ctx context.Context) ([]InteractionEdge, error) {
 	rows, err := d.QueryContext(ctx, `SELECT
   s.slug, r.slug, COUNT(*), MAX(t.updated_at)
 FROM tasks t
 JOIN agents r ON r.id = t.agent_id
 JOIN agents s ON s.id = t.sender_agent_id
-WHERE t.sender_agent_id IS NOT NULL
+WHERE t.sender_agent_id IS NOT NULL AND s.hidden = 0 AND r.hidden = 0
 GROUP BY s.id, r.id
 ORDER BY COUNT(*) DESC`)
 	if err != nil {
@@ -188,12 +267,14 @@ ORDER BY COUNT(*) DESC`)
 }
 
 // ListInteractionNodes returns every agent as a graph node, with the
-// owner's avatar when the agent is owned by a logged-in user.
+// owner's avatar when the agent is owned by a logged-in user. Hidden
+// (guest sandbox) agents are excluded.
 func (d *DB) ListInteractionNodes(ctx context.Context) ([]InteractionNode, error) {
 	rows, err := d.QueryContext(ctx, `SELECT
   a.slug, a.name, COALESCE(u.avatar_url, '')
 FROM agents a
 LEFT JOIN users u ON u.id = a.owner_user_id
+WHERE a.hidden = 0
 ORDER BY a.slug`)
 	if err != nil {
 		return nil, fmt.Errorf("db: interaction nodes: %w", err)

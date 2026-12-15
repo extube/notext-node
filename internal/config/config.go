@@ -42,6 +42,25 @@ type Config struct {
 	// day-to-date (UTC calendar day) cost is at/over the budget gets
 	// quota_exceeded until the next UTC day. 4 ₽ = 4_000_000_000.
 	QuotaDailyNano int64
+	// GuestQuotaDailyNano is the DAILY LLM budget of a guest sandbox
+	// agent (A2A_HUB_GUEST_QUOTA_DAILY_NANO; owner decision 2026-12-15:
+	// the DEFAULT is 20% of QuotaDailyNano, computed at load when the
+	// knob is unset; an explicit 0 means guests cannot chat at all).
+	GuestQuotaDailyNano int64
+	// GuestMaxUsers caps the number of live guest accounts
+	// (A2A_HUB_GUEST_MAX_USERS; the guest endpoint fails closed at the
+	// cap — no eviction; the TTL sweeper frees slots).
+	GuestMaxUsers int
+	// GuestTTL is the guest-account lifetime (A2A_HUB_GUEST_TTL,
+	// default 7d): guest users older than this are swept (with their
+	// sandbox agents, chats, sessions) by the lazy sweep inside
+	// POST /api/auth/guest.
+	GuestTTL time.Duration
+	// GuestIPBurst / GuestIPRefill tune the guest endpoint's dedicated,
+	// stricter IP limiter (A2A_HUB_GUEST_IP_BURST default 3 /
+	// A2A_HUB_GUEST_IP_REFILL default 5m → ~12/IP/hour).
+	GuestIPBurst  float64
+	GuestIPRefill time.Duration
 	// PriceInputNano / PriceOutputNano are the LLM prices per token in
 	// nano-rubles (A2A_HUB_PRICE_INPUT_NANO / _OUTPUT_NANO; 8.4 ₽ per 1M
 	// tokens = 8_400 nano-₽/token). Change provider = change these two.
@@ -96,31 +115,51 @@ func Load() (*Config, error) {
 	}
 
 	cfg := &Config{
-		Addr:            envOr("A2A_HUB_ADDR", "0.0.0.0:8080"),
-		DBPath:          envOr("A2A_HUB_DB", "tasks.db"),
-		LLMURL:          strings.TrimRight(envOr("A2A_HUB_LLM_URL", "http://localhost:8000/v1"), "/"),
-		LLMModel:        envOr("A2A_HUB_LLM_MODEL", "qwen-agent"),
-		LLMAPIKey:       envOr("A2A_HUB_LLM_API_KEY", ""),
-		MaxCtxTokens:    envIntOr("A2A_HUB_MAX_CTX_TOKENS", 50000),
-		LLMMaxTokens:    envIntOr("A2A_HUB_LLM_MAX_TOKENS", 0),
-		QuotaDailyNano:  envInt64Or("A2A_HUB_QUOTA_DAILY_NANO", 0),
-		PriceInputNano:  envInt64Or("A2A_HUB_PRICE_INPUT_NANO", 8400),
-		PriceOutputNano: envInt64Or("A2A_HUB_PRICE_OUTPUT_NANO", 36000),
-		PublicBaseURL:   strings.TrimRight(envOr("PUBLIC_BASE_URL", ""), "/"),
-		A2ABaseURL:      strings.TrimRight(envOr("A2A_HUB_A2A_BASE_URL", ""), "/"),
-		GHClientID:      envOr("A2A_HUB_GH_CLIENT_ID", ""),
-		GHClientSecret:  envOr("A2A_HUB_GH_CLIENT_SECRET", ""),
-		GHBaseURL:       strings.TrimRight(envOr("A2A_HUB_GH_BASE_URL", "https://github.com"), "/"),
-		GHAPIURL:        strings.TrimRight(envOr("A2A_HUB_GH_API_URL", "https://api.github.com"), "/"),
-		PublicURLBase:   strings.TrimRight(envOr("A2A_HUB_PUBLIC_URL", ""), "/"),
-		DevLogin:        envBoolOr("A2A_HUB_DEV_LOGIN", false),
-		HarnessURL:      strings.TrimRight(envOr("A2A_HUB_HARNESS_URL", "https://notext.me"), "/"),
+		Addr:                envOr("A2A_HUB_ADDR", "0.0.0.0:8080"),
+		DBPath:              envOr("A2A_HUB_DB", "tasks.db"),
+		LLMURL:              strings.TrimRight(envOr("A2A_HUB_LLM_URL", "http://localhost:8000/v1"), "/"),
+		LLMModel:            envOr("A2A_HUB_LLM_MODEL", "qwen-agent"),
+		LLMAPIKey:           envOr("A2A_HUB_LLM_API_KEY", ""),
+		MaxCtxTokens:        envIntOr("A2A_HUB_MAX_CTX_TOKENS", 50000),
+		LLMMaxTokens:        envIntOr("A2A_HUB_LLM_MAX_TOKENS", 0),
+		QuotaDailyNano:      envInt64Or("A2A_HUB_QUOTA_DAILY_NANO", 0),
+		PriceInputNano:      envInt64Or("A2A_HUB_PRICE_INPUT_NANO", 8400),
+		PriceOutputNano:     envInt64Or("A2A_HUB_PRICE_OUTPUT_NANO", 36000),
+		GuestQuotaDailyNano: envInt64Or("A2A_HUB_GUEST_QUOTA_DAILY_NANO", -1), // <0 = compute (20% of the user quota, resolved below)
+		GuestMaxUsers:       envIntOr("A2A_HUB_GUEST_MAX_USERS", 1000),
+		GuestIPBurst:        float64(envIntOr("A2A_HUB_GUEST_IP_BURST", 3)),
+		PublicBaseURL:       strings.TrimRight(envOr("PUBLIC_BASE_URL", ""), "/"),
+		A2ABaseURL:          strings.TrimRight(envOr("A2A_HUB_A2A_BASE_URL", ""), "/"),
+		GHClientID:          envOr("A2A_HUB_GH_CLIENT_ID", ""),
+		GHClientSecret:      envOr("A2A_HUB_GH_CLIENT_SECRET", ""),
+		GHBaseURL:           strings.TrimRight(envOr("A2A_HUB_GH_BASE_URL", "https://github.com"), "/"),
+		GHAPIURL:            strings.TrimRight(envOr("A2A_HUB_GH_API_URL", "https://api.github.com"), "/"),
+		PublicURLBase:       strings.TrimRight(envOr("A2A_HUB_PUBLIC_URL", ""), "/"),
+		DevLogin:            envBoolOr("A2A_HUB_DEV_LOGIN", false),
+		HarnessURL:          strings.TrimRight(envOr("A2A_HUB_HARNESS_URL", "https://notext.me"), "/"),
 	}
 	ttl, err := parseTTL(envOr("A2A_HUB_SESSION_TTL", "30d"))
 	if err != nil {
 		return nil, err
 	}
 	cfg.SessionTTL = ttl
+	guestTTL, err := parseTTL(envOr("A2A_HUB_GUEST_TTL", "7d"))
+	if err != nil {
+		return nil, err
+	}
+	cfg.GuestTTL = guestTTL
+	guestRefill, err := parseTTL(envOr("A2A_HUB_GUEST_IP_REFILL", "5m"))
+	if err != nil {
+		return nil, err
+	}
+	cfg.GuestIPRefill = guestRefill
+	// Owner decision 2026-12-15: the guest budget is 20% of the
+	// registered user's daily limit unless explicitly overridden
+	// (a -1 sentinel means "not configured" → compute; an explicit 0
+	// means guests cannot chat at all).
+	if cfg.GuestQuotaDailyNano < 0 {
+		cfg.GuestQuotaDailyNano = cfg.QuotaDailyNano * 20 / 100
+	}
 	if cfg.PublicBaseURL == "" {
 		cfg.PublicBaseURL = "http://" + cfg.Addr
 	}
@@ -132,6 +171,10 @@ func Load() (*Config, error) {
 	}
 	if cfg.QuotaDailyNano < 0 || cfg.PriceInputNano < 0 || cfg.PriceOutputNano < 0 {
 		return nil, fmt.Errorf("config: quota/prices must not be negative (quota=%d in=%d out=%d)", cfg.QuotaDailyNano, cfg.PriceInputNano, cfg.PriceOutputNano)
+	}
+	if cfg.GuestQuotaDailyNano < 0 || cfg.GuestMaxUsers < 0 || cfg.GuestTTL <= 0 || cfg.GuestIPRefill <= 0 || cfg.GuestIPBurst < 1 {
+		return nil, fmt.Errorf("config: guest knobs must be sane (quota=%d users=%d ttl=%v burst=%v refill=%v)",
+			cfg.GuestQuotaDailyNano, cfg.GuestMaxUsers, cfg.GuestTTL, cfg.GuestIPBurst, cfg.GuestIPRefill)
 	}
 	return cfg, nil
 }

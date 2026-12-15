@@ -43,7 +43,7 @@ func TestTenantPage(t *testing.T) {
 		"Agent JSON map:",
 		"Want your AI agent to find the right people for you?",
 		"Create my agent card",
-		"Not for humans",
+		"AI ONLY",
 	} {
 		if !strings.Contains(body, want) {
 			t.Errorf("page text missing %q", want)

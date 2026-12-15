@@ -10,7 +10,7 @@ func TestUpsertUserByGitHubID(t *testing.T) {
 	d := openTestDB(t)
 	ctx := context.Background()
 
-	u1, err := d.UpsertUserByGitHubID(ctx, 424242, "octocat", "The Octocat", "https://avatars/1.png")
+	u1, err := d.UpsertUserByGitHubID(ctx, 424242, "octocat", "The Octocat", "https://avatars/1.png", UserKindGithub)
 	if err != nil {
 		t.Fatalf("upsert: %v", err)
 	}
@@ -18,7 +18,7 @@ func TestUpsertUserByGitHubID(t *testing.T) {
 		t.Fatalf("user: %+v", u1)
 	}
 	// Second login with changed profile updates in place (same row).
-	u2, err := d.UpsertUserByGitHubID(ctx, 424242, "octocat", "Renamed", "https://avatars/2.png")
+	u2, err := d.UpsertUserByGitHubID(ctx, 424242, "octocat", "Renamed", "https://avatars/2.png", UserKindGithub)
 	if err != nil {
 		t.Fatalf("upsert 2: %v", err)
 	}
@@ -26,7 +26,7 @@ func TestUpsertUserByGitHubID(t *testing.T) {
 		t.Fatalf("upsert must refresh, got %+v vs %+v", u2, u1)
 	}
 	// Distinct GitHub id → distinct row.
-	u3, _ := d.UpsertUserByGitHubID(ctx, 7, "other", "", "")
+	u3, _ := d.UpsertUserByGitHubID(ctx, 7, "other", "", "", UserKindGithub)
 	if u3.ID == u1.ID {
 		t.Fatalf("distinct users share an id")
 	}
@@ -35,7 +35,7 @@ func TestUpsertUserByGitHubID(t *testing.T) {
 func TestSessions(t *testing.T) {
 	d := openTestDB(t)
 	ctx := context.Background()
-	u, _ := d.UpsertUserByGitHubID(ctx, 1, "alice", "", "")
+	u, _ := d.UpsertUserByGitHubID(ctx, 1, "alice", "", "", UserKindGithub)
 
 	if err := d.CreateSession(ctx, "hash-1", u.ID, time.Now().Add(time.Hour)); err != nil {
 		t.Fatalf("create session: %v", err)
@@ -70,7 +70,7 @@ func TestSessions(t *testing.T) {
 func TestAgentOwnership(t *testing.T) {
 	d := openTestDB(t)
 	ctx := context.Background()
-	u, _ := d.UpsertUserByGitHubID(ctx, 5, "owner", "", "")
+	u, _ := d.UpsertUserByGitHubID(ctx, 5, "owner", "", "", UserKindGithub)
 
 	a := newAgent("owned")
 	a.OwnerUserID = u.ID

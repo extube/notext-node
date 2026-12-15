@@ -20,6 +20,8 @@ import (
 	"net/http"
 	"regexp"
 	"strings"
+
+	"a2ahub/internal/db"
 )
 
 // devLoginRe bounds the accepted dev login like GitHub does: 1–39
@@ -59,7 +61,7 @@ func (d *Deps) devLogin(w http.ResponseWriter, r *http.Request) {
 	// users without a set name show their login the same way).
 	name := strings.ToUpper(login[:1]) + login[1:]
 	avatar := "https://github.com/" + login + ".png"
-	user, err := d.DB.UpsertUserByGitHubID(r.Context(), devLoginGitHubID(login), login, name, avatar)
+	user, err := d.DB.UpsertUserByGitHubID(r.Context(), devLoginGitHubID(login), login, name, avatar, db.UserKindGithub)
 	if err != nil {
 		slog.Error("api: dev-login user upsert failed", slog.Any("err", err))
 		writeErr(w, http.StatusInternalServerError, "internal", "login failed")

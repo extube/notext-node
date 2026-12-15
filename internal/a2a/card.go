@@ -65,7 +65,9 @@ func (d *Deps) hubCard() *Card {
 func (d *Deps) tenantCard(w http.ResponseWriter, r *http.Request) {
 	slug := r.PathValue("slug")
 	agent, err := d.DB.GetAgentBySlug(r.Context(), slug)
-	if err == db.ErrNotFound {
+	if err == db.ErrNotFound || (err == nil && agent.Hidden) {
+		// Hidden (guest sandbox) agents are invisible: their card is a
+		// clean 404 — the slug's existence is not even confirmed.
 		httpError(w, http.StatusNotFound, "unknown agent: "+slug)
 		return
 	}
@@ -129,7 +131,10 @@ func cardSkills(rows []db.AgentSkill) []Skill {
 }
 
 // resolveAgent returns the agent for a tenant slug, mapping errors to
-// HTTP/JSON-RPC failures. suspended agents yield "rejected".
+// HTTP/JSON-RPC failures. suspended agents yield "rejected". Hidden
+// (guest sandbox) agents yield not_found — they are unreachable
+// inbound: no other agent can message, search, bond with or even
+// confirm the existence of a guest agent (owner directive 2026-12-15).
 func (d *Deps) resolveAgent(ctx context.Context, slug string) (*db.Agent, *Error) {
 	if slug == "" {
 		return nil, &Error{Code: codeInvalidRequest, Message: "no tenant given (path /a2a/{slug}, params.tenant or Host subdomain)"}
@@ -140,6 +145,9 @@ func (d *Deps) resolveAgent(ctx context.Context, slug string) (*db.Agent, *Error
 	}
 	if err != nil {
 		return nil, &Error{Code: codeInternalError, Message: "internal error"}
+	}
+	if agent.Hidden {
+		return nil, &Error{Code: codeAgentNotFound, Message: "unknown agent: " + slug}
 	}
 	if agent.Status != "active" {
 		return nil, &Error{Code: codeAgentSuspended, Message: "agent is suspended", Data: map[string]string{"tenant": agent.Slug}}

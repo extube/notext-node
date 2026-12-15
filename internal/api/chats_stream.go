@@ -1,5 +1,6 @@
 // Backend revision pass 4 — the SSE chat send endpoint:
-// POST /api/me/agents/{id}/chats/{chat_id}/messages/stream.
+// POST /api/agents/{id}/chats/{chat_id}/messages/stream (moved to the
+// a2h_ agent surface per the 2026-12-15 endpoint-space restructure).
 //
 // Streams the agent's reply to the harness token-by-token. The
 // synchronous postChat (chats.go) stays EXACTLY as is — it is the
@@ -43,10 +44,11 @@ type sseEvent struct {
 	data any
 }
 
-// postChatStream handles POST /api/me/agents/{id}/chats/{chat_id}/
-// messages/stream — the a2u_ session surface (the harness's web
-// session; 401/404 semantics identical to the other /api/me agent
-// routes). Response: text/event-stream with events
+// postChatStream handles POST /api/agents/{id}/chats/{chat_id}/
+// messages/stream — the a2h_ AGENT surface (owner directive
+// 2026-12-15: ALL chatting moved to the agent token so the chat
+// credential is UI-independent; 401/404 semantics identical to the
+// other agent routes). Response: text/event-stream with events
 //
 //	event: delta  data: {"text": "..."}              ← answer tokens
 //	event: phase  data: {"tool": "search_contacts"}  ← tool started
@@ -58,7 +60,7 @@ type sseEvent struct {
 // the same status the sync endpoint would produce. Everything after the
 // headers surfaces through `error` events.
 func (d *Deps) postChatStream(w http.ResponseWriter, r *http.Request) {
-	agent := d.ownedAgent(w, r)
+	agent := d.requireSelf(w, r)
 	if agent == nil {
 		return
 	}
@@ -77,14 +79,18 @@ func (d *Deps) postChatStream(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// §QUOTA (owner directive 2026-12-08): the per-user monthly LLM
-	// budget — checked BEFORE the user message is persisted (the same
+	// §QUOTA: the PER-AGENT daily LLM budget (2026-12-15 restructure)
+	// — checked BEFORE the user message is persisted (the same
 	// no-duplicate-turn rule as the sync endpoint). A 429 here is a
 	// plain JSON START failure → the client's fallback (quota-blocked
 	// too) → the honest inline error, no generation at all.
-	quota := chat.Quota{DB: d.DB, DailyNano: d.Cfg.QuotaDailyNano,
-		PriceInputNano: d.Cfg.PriceInputNano, PriceOutputNano: d.Cfg.PriceOutputNano}
-	blocked, usageSink := quota.Gate(r.Context(), agent.OwnerUserID)
+	quota := d.chatQuota(agent)
+	blocked, usageSink := quota.Gate(r.Context(), agent.ID, agent.Hidden)
+	if blocked {
+		writeErr(w, http.StatusTooManyRequests, "quota_exceeded",
+			"daily token quota exceeded — renews at midnight UTC")
+		return
+	}
 	if blocked {
 		writeErr(w, http.StatusTooManyRequests, "quota_exceeded",
 			"daily token quota exceeded — renews at midnight UTC")
@@ -161,7 +167,7 @@ func (d *Deps) postChatStream(w http.ResponseWriter, r *http.Request) {
 		reply, guarded, err := d.Engine.RunGuardedStream(genCtx, chat.Options{
 			System:  system,
 			History: history,
-			Tools:   skills.Definitions(),
+			Tools:   d.chatTools(agent),
 			Exec: func(ctx context.Context, name, args string) (string, error) {
 				return d.Skills.Execute(ctx, cc, name, args)
 			},

@@ -32,6 +32,10 @@ type Deps struct {
 	// one hub does not consume another hub's budget).
 	authLimiter *limiter
 
+	// guestLimiter rate-limits POST /api/auth/guest with its own,
+	// stricter budget (one guest flow cannot exhaust the auth limiter).
+	guestLimiter *limiter
+
 	// StreamHeartbeat overrides the SSE heartbeat cadence of the
 	// streaming chat endpoint (pass 4; zero → the ~15s default — set by
 	// tests to observe heartbeats quickly).
@@ -45,6 +49,11 @@ func NewRouter(d *Deps) http.Handler {
 	if d.authLimiter == nil {
 		// Burst of 10, refilling one request per 6 seconds (~10/min/IP).
 		d.authLimiter = newLimiter(10, 6*time.Second)
+	}
+	if d.guestLimiter == nil {
+		// Stricter guest budget (config-tunable): burst 3, one refill
+		// per 5 minutes (~12/IP/hour).
+		d.guestLimiter = newLimiter(d.Cfg.GuestIPBurst, d.Cfg.GuestIPRefill)
 	}
 	mux := http.NewServeMux()
 	auth := Middleware(d.DB)
@@ -61,6 +70,9 @@ func NewRouter(d *Deps) http.Handler {
 	mux.HandleFunc("GET /api/auth/github/start", d.limit(d.githubStart))
 	mux.HandleFunc("GET /api/auth/github/callback", d.limit(d.githubCallback))
 	mux.HandleFunc("POST /api/auth/dev-login", d.limit(d.devLogin))
+	// Guest mode (owner directive 2026-12-15): its OWN, stricter IP
+	// limiter — guests may not share the auth budget.
+	mux.HandleFunc("POST /api/auth/guest", d.limitGuest(d.guestLogin))
 	mux.HandleFunc("POST /api/auth/logout", session(d.logout))
 
 	// Authenticated (agent must act on itself only).
@@ -79,6 +91,11 @@ func NewRouter(d *Deps) http.Handler {
 	add("GET /api/agents/{id}/chats/{chat_id}", d.getChat)
 	add("POST /api/agents/{id}/chats/{chat_id}", d.postChat)
 	add("DELETE /api/agents/{id}/chats/{chat_id}", d.deleteChat)
+	// ALL chatting is the a2h_ agent surface (owner directive
+	// 2026-12-15, endpoint-space restructure): the SSE stream moved out
+	// of the session zone — the agent token IS the chat credential,
+	// UI-independent (any future harness can drive the agent).
+	add("POST /api/agents/{id}/chats/{chat_id}/messages/stream", d.postChatStream)
 	add("GET /api/agents/{id}/contacts", d.getContacts)
 
 	// Session-scoped management (web harness).

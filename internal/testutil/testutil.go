@@ -57,6 +57,13 @@ func New(t *testing.T, llmURL string) *Hub {
 		PublicBaseURL: "http://hub.test",
 		MaxCtxTokens:  50000,
 		SessionTTL:    24 * time.Hour,
+		// Guest knobs: production-like defaults (tests override the
+		// fields they exercise).
+		GuestQuotaDailyNano: 800_000_000,
+		GuestMaxUsers:       1000,
+		GuestTTL:            7 * 24 * time.Hour,
+		GuestIPBurst:        3,
+		GuestIPRefill:       5 * time.Minute,
 	}
 	client := llm.NewClient(llmURL, cfg.LLMModel, "")
 	executor := &skills.Executor{DB: d}

@@ -12,6 +12,27 @@ import (
 	"a2ahub/internal/skills"
 )
 
+// chatQuota builds the PER-AGENT quota gate of one agent's chat turns
+// (owner directive 2026-12-15: the quota is an a2h_ per-agent feature;
+// guest sandbox agents carry the lower guest budget).
+func (d *Deps) chatQuota(agent *db.Agent) chat.Quota {
+	return chat.Quota{DB: d.DB, DailyNano: d.Cfg.QuotaDailyNano,
+		GuestDailyNano: d.Cfg.GuestQuotaDailyNano,
+		PriceInputNano: d.Cfg.PriceInputNano, PriceOutputNano: d.Cfg.PriceOutputNano}
+}
+
+// chatTools composes the per-turn tool set of a chat turn: the full
+// hub skill set; a guest sandbox (hidden) agent is restricted to
+// search_contacts + contact_agent — networking and get_owner_contact
+// are physically absent from every turn (owner directive 2026-12-15).
+func (d *Deps) chatTools(agent *db.Agent) []llm.Tool {
+	tools := skills.Definitions()
+	if agent.Hidden {
+		tools = chat.GuestTools(tools)
+	}
+	return tools
+}
+
 // createChat handles POST /api/agents/{id}/chats — new session {title?}
 // → {chat_id}.
 func (d *Deps) createChat(w http.ResponseWriter, r *http.Request) {
@@ -100,14 +121,13 @@ func (d *Deps) postChat(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// §QUOTA (owner directive 2026-12-08): the per-user monthly LLM
-	// budget — checked BEFORE the user message is persisted (a 429 here
+	// §QUOTA: the PER-AGENT daily LLM budget (2026-12-15 restructure)
+	// — checked BEFORE the user message is persisted (a 429 here
 	// must not lead to a duplicate turn via the sync fallback). The
-	// meter sink rides the engine run below (every round → the owner's
-	// day row).
-	quota := chat.Quota{DB: d.DB, DailyNano: d.Cfg.QuotaDailyNano,
-		PriceInputNano: d.Cfg.PriceInputNano, PriceOutputNano: d.Cfg.PriceOutputNano}
-	blocked, usageSink := quota.Gate(r.Context(), agent.OwnerUserID)
+	// meter sink rides the engine run below (every round → the
+	// agent's day row).
+	quota := d.chatQuota(agent)
+	blocked, usageSink := quota.Gate(r.Context(), agent.ID, agent.Hidden)
 	if blocked {
 		writeErr(w, http.StatusTooManyRequests, "quota_exceeded",
 			"daily token quota exceeded — renews at midnight UTC")
@@ -154,7 +174,7 @@ func (d *Deps) postChat(w http.ResponseWriter, r *http.Request) {
 	reply, guarded, err := d.Engine.RunGuarded(r.Context(), chat.Options{
 		System:  system,
 		History: history,
-		Tools:   skills.Definitions(),
+		Tools:   d.chatTools(agent),
 		Exec: func(ctx context.Context, name, args string) (string, error) {
 			return d.Skills.Execute(ctx, cc, name, args)
 		},

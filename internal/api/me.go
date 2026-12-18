@@ -17,17 +17,27 @@ import (
 )
 
 // userSummary is the public shape of the logged-in person. kind lets
-// the front-end branch guest UI states ('github' | 'guest').
+// the front-end branch guest UI states ('github' | 'guest'). The
+// consent fields (task 248, compliance P0) let clients re-prompt when
+// the policy version changes — null until a consent payload arrived.
 type userSummary struct {
-	ID        string `json:"id"`
-	Login     string `json:"login"`
-	Name      string `json:"name"`
-	AvatarURL string `json:"avatar_url"`
-	Kind      string `json:"kind"`
+	ID                   string  `json:"id"`
+	Login                string  `json:"login"`
+	Name                 string  `json:"name"`
+	AvatarURL            string  `json:"avatar_url"`
+	Kind                 string  `json:"kind"`
+	ConsentAt            *string `json:"consent_at"`
+	ConsentPolicyVersion *string `json:"consent_policy_version"`
 }
 
 func summarizeUser(u *db.User) userSummary {
-	return userSummary{ID: u.ID, Login: u.Login, Name: u.Name, AvatarURL: u.AvatarURL, Kind: u.Kind}
+	s := userSummary{ID: u.ID, Login: u.Login, Name: u.Name, AvatarURL: u.AvatarURL, Kind: u.Kind}
+	if u.ConsentAt != nil {
+		v := u.ConsentAt.UTC().Format(time.RFC3339)
+		s.ConsentAt = &v
+		s.ConsentPolicyVersion = &u.ConsentPolicyVersion
+	}
+	return s
 }
 
 // agentSummary is the directory-style agent entry with the canonical
@@ -93,6 +103,103 @@ func (d *Deps) ownedAgent(w http.ResponseWriter, r *http.Request) *db.Agent {
 		return nil
 	}
 	return agent
+}
+
+// deleteMe handles DELETE /api/me {confirm:"delete-account"} (task 249,
+// compliance P0 — 152-FZ consent withdrawal / GDPR erasure): every
+// owned agent goes through the EXISTING DeleteAgent cascade (the single
+// source of truth — slugs move through deleted_slugs), then the
+// sessions + usage rows + the users row. 204; subsequent authenticated
+// calls 401. 400 without the exact confirm body (accidental triggers).
+// Works for both kinds: 'github' and 'guest' (guests deleted outright).
+func (d *Deps) deleteMe(w http.ResponseWriter, r *http.Request) {
+	user := d.requireUser(w, r)
+	if user == nil {
+		return
+	}
+	var body struct {
+		Confirm string `json:"confirm"`
+	}
+	if !decodeJSON(w, r, &body) {
+		return
+	}
+	if body.Confirm != "delete-account" {
+		writeErr(w, http.StatusBadRequest, "bad_request",
+			`the body must be {"confirm":"delete-account"} — this deletion is irreversible`)
+		return
+	}
+	if err := d.DB.DeleteUserAccount(r.Context(), user.ID); err != nil {
+		if err == db.ErrNotFound {
+			writeErr(w, http.StatusNotFound, "not_found", "no such account")
+			return
+		}
+		slog.Error("api: account delete failed", slog.Any("err", err))
+		writeErr(w, http.StatusInternalServerError, "internal", "delete failed")
+		return
+	}
+	// The response cookie is cleared too — the browser forgets the dead
+	// session immediately.
+	d.clearSessionCookie(w)
+	slog.Info("api: account deleted", slog.String("user_id", user.ID), slog.String("kind", user.Kind))
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// exportMe handles GET /api/me/export (task 249, compliance P0 — GDPR
+// portability): a JSON attachment with the account's OWN data only
+// (agents, persona files, profiles, contacts, chats incl. messages,
+// tasks); tokens appear as ids + created_at ONLY — no hashes, no
+// plaintext, and never anyone else's data.
+func (d *Deps) exportMe(w http.ResponseWriter, r *http.Request) {
+	user := d.requireUser(w, r)
+	if user == nil {
+		return
+	}
+	acc, agents, err := d.DB.ExportUserAccount(r.Context(), user.ID)
+	if err != nil {
+		if err == db.ErrNotFound {
+			writeErr(w, http.StatusNotFound, "not_found", "no such account")
+			return
+		}
+		slog.Error("api: export failed", slog.Any("err", err))
+		writeErr(w, http.StatusInternalServerError, "internal", "export failed")
+		return
+	}
+	w.Header().Set("Content-Disposition", `attachment; filename="notext-export.json"`)
+	writeJSON(w, http.StatusOK, map[string]any{"account": acc, "agents": agents})
+}
+
+// recordConsent handles POST /api/me/consent {policy_version} (task 248,// compliance P0): records/refreshes the session user's entry consent and
+// answers the FRESH user summary (the consent fields included). 400 on
+// a missing/empty/oversized version.
+func (d *Deps) recordConsent(w http.ResponseWriter, r *http.Request) {
+	user := d.requireUser(w, r)
+	if user == nil {
+		return
+	}
+	var body struct {
+		PolicyVersion string `json:"policy_version"`
+	}
+	if !decodeJSON(w, r, &body) {
+		return
+	}
+	version := strings.TrimSpace(body.PolicyVersion)
+	if !consentVersionRe.MatchString(version) {
+		writeErr(w, http.StatusBadRequest, "bad_request",
+			"policy_version is required (1-64 chars [0-9A-Za-z._-])")
+		return
+	}
+	if err := d.DB.SetConsent(r.Context(), user.ID, version); err != nil {
+		slog.Error("api: consent persist failed", slog.Any("err", err))
+		writeErr(w, http.StatusInternalServerError, "internal", "consent persist failed")
+		return
+	}
+	fresh, err := d.DB.GetUserByID(r.Context(), user.ID)
+	if err != nil {
+		slog.Error("api: consent reload failed", slog.Any("err", err))
+		writeErr(w, http.StatusInternalServerError, "internal", "consent reload failed")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"user": summarizeUser(fresh)})
 }
 
 // getMe handles GET /api/me — the session user and their agents.

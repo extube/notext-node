@@ -21,6 +21,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -45,44 +46,72 @@ func (d *Deps) stateHMAC(payload string) string {
 	return hex.EncodeToString(mac.Sum(nil))
 }
 
-// signState returns "<nonce>.<exp>.<sig>".
-func (d *Deps) signState() (string, error) {
+// signState returns "<nonce>.<exp>.<sig>" — or, when an entry consent
+// rides the start URL (task 248, compliance P0), the 4-part
+// "<nonce>.<exp>.<consent>.<sig>": the consent version travels INSIDE
+// the signed state to survive the GitHub roundtrip unmodified.
+func (d *Deps) signState(consent string) (string, error) {
 	var b [16]byte
 	if _, err := rand.Read(b[:]); err != nil {
 		return "", err
 	}
 	nonce := hex.EncodeToString(b[:])
 	payload := nonce + "." + strconv.FormatInt(time.Now().Add(oauthStateTTL).Unix(), 10)
+	if consent != "" {
+		payload += "." + consent
+	}
 	return payload + "." + d.stateHMAC(payload), nil
 }
 
+// consentVersionRe bounds an accepted consent policy version (task 248):
+// 1–64 chars of the safe state alphabet (it rides the signed state).
+var consentVersionRe = regexp.MustCompile(`^[0-9A-Za-z._-]{1,64}$`)
+
 // checkState validates the signed state (HMAC + expiry) and that the
 // query value matches the cookie value.
-func (d *Deps) checkState(cookie, query string) bool {
+// checkState validates the signed state (HMAC + expiry) and that the
+// query value matches the cookie value. It returns the consent version
+// embedded in the state ("" for the plain 3-part format).
+func (d *Deps) checkState(cookie, query string) (string, bool) {
 	if cookie == "" || subtle.ConstantTimeCompare([]byte(cookie), []byte(query)) != 1 {
-		return false
+		return "", false
 	}
 	parts := strings.Split(cookie, ".")
-	if len(parts) != 3 {
-		return false
+	if len(parts) != 3 && len(parts) != 4 {
+		return "", false
 	}
-	payload := parts[0] + "." + parts[1]
-	if subtle.ConstantTimeCompare([]byte(d.stateHMAC(payload)), []byte(parts[2])) != 1 {
-		return false
+	consent := ""
+	if len(parts) == 4 {
+		consent = parts[2]
+		if !consentVersionRe.MatchString(consent) {
+			return "", false
+		}
+	}
+	payload := strings.Join(parts[:len(parts)-1], ".")
+	if subtle.ConstantTimeCompare([]byte(d.stateHMAC(payload)), []byte(parts[len(parts)-1])) != 1 {
+		return "", false
 	}
 	exp, err := strconv.ParseInt(parts[1], 10, 64)
-	return err == nil && exp > time.Now().Unix()
+	return consent, err == nil && exp > time.Now().Unix()
 }
 
 // githubStart handles GET /api/auth/github/start: 302 to GitHub with a
-// signed state cookie.
+// signed state cookie. The optional `?consent=` query param (task 248,
+// compliance P0 — the web gate's policy version) travels INSIDE the
+// signed state.
 func (d *Deps) githubStart(w http.ResponseWriter, r *http.Request) {
 	if !d.githubConfigured() {
 		writeErr(w, http.StatusServiceUnavailable, "not_configured",
 			"GitHub login is not configured (A2A_HUB_GH_CLIENT_ID/SECRET)")
 		return
 	}
-	state, err := d.signState()
+	consent := r.URL.Query().Get("consent")
+	if consent != "" && !consentVersionRe.MatchString(consent) {
+		writeErr(w, http.StatusBadRequest, "invalid_consent",
+			"consent policy version must be 1-64 chars [0-9A-Za-z._-]")
+		return
+	}
+	state, err := d.signState(consent)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, "internal", "state generation failed")
 		return
@@ -116,7 +145,8 @@ func (d *Deps) githubCallback(w http.ResponseWriter, r *http.Request) {
 	if c, err := r.Cookie(oauthStateCookie); err == nil {
 		cookieState = c.Value
 	}
-	if code == "" || !d.checkState(cookieState, state) {
+	consent, ok := d.checkState(cookieState, state)
+	if code == "" || !ok {
 		writeErr(w, http.StatusBadRequest, "invalid_state", "missing or invalid OAuth state")
 		return
 	}
@@ -149,6 +179,17 @@ func (d *Deps) githubCallback(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, "internal", "login failed")
 		return
 	}
+	// The entry consent (task 248, compliance P0): the version riding
+	// the signed state is persisted; WITHOUT it the row stays untouched.
+	// The response carries the FRESH record (a reload — the upserted
+	// struct predates the consent write).
+	if consent != "" {
+		if err := d.DB.SetConsent(r.Context(), user.ID, consent); err != nil {
+			slog.Error("api: consent persist failed", slog.Any("err", err))
+		} else if fresh, err := d.DB.GetUserByID(r.Context(), user.ID); err == nil {
+			user = fresh
+		}
+	}
 	d.issueSession(w, r, user)
 }
 
@@ -170,10 +211,27 @@ func (d *Deps) issueSession(w http.ResponseWriter, r *http.Request, user *db.Use
 	}
 	d.setSessionCookie(w, token)
 	// The access token is used once and discarded; it is never stored.
+	// The user payload carries the consent fields too (task 248) — the
+	// gate re-prompts on a version change without a second /api/me.
+	consentAt, consentVersion := consentOf(user)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"token": token,
-		"user":  map[string]any{"id": user.ID, "login": user.Login, "name": user.Name, "avatar_url": user.AvatarURL},
+		"user": map[string]any{
+			"id": user.ID, "login": user.Login, "name": user.Name,
+			"avatar_url": user.AvatarURL,
+			"consent_at": consentAt, "consent_policy_version": consentVersion,
+		},
 	})
+}
+
+// consentOf extracts the nullable consent fields of a user for the
+// login/summary payloads (nil when never consented).
+func consentOf(user *db.User) (at, version any) {
+	if user.ConsentAt == nil {
+		return nil, nil
+	}
+	v := user.ConsentAt.UTC().Format(time.RFC3339)
+	return v, user.ConsentPolicyVersion
 }
 
 // exchangeCode trades the one-time OAuth code for a GitHub access token.

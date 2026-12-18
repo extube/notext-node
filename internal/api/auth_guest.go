@@ -39,11 +39,14 @@ package api
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"hash/fnv"
+	"io"
 	"log/slog"
 	"net"
 	"net/http"
+	"strings"
 	"time"
 
 	"a2ahub/internal/db"
@@ -106,6 +109,26 @@ func (d *Deps) guestLogin(w http.ResponseWriter, r *http.Request) {
 		slog.Info("api: guest sweep purged", slog.Int("users", n))
 	}
 
+	// The entry consent (task 248, compliance P0): the web gate sends
+	// {policy_version} in the body; an absent/empty payload (old
+	// clients, pre-gate) leaves the row untouched.
+	var consentBody struct {
+		PolicyVersion string `json:"policy_version"`
+	}
+	if r.Body != nil {
+		if err := json.NewDecoder(r.Body).Decode(&consentBody); err != nil && err != io.EOF {
+			// Not a JSON body — tolerate (the old clients send none);
+			// a malformed NON-empty body is not a consent.
+			consentBody.PolicyVersion = ""
+		}
+	}
+	policyVersion := strings.TrimSpace(consentBody.PolicyVersion)
+	if policyVersion != "" && !consentVersionRe.MatchString(policyVersion) {
+		writeErr(w, http.StatusBadRequest, "invalid_consent",
+			"consent policy version must be 1-64 chars [0-9A-Za-z._-]")
+		return
+	}
+
 	// Device binding: read (or mint) the device token. A KNOWN device
 	// (its derived user row already exists) re-enters that user — the
 	// multi-session block. A fresh device is subject to the global
@@ -157,6 +180,17 @@ func (d *Deps) guestLogin(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, "internal", "guest login failed")
 		return
 	}
+	// The entry consent (task 248): persist BEFORE any fallible tail so
+	// the acceptance is never lost to a later failure; the response
+	// carries the FRESH record (a reload — the upserted struct predates
+	// the consent write).
+	if policyVersion != "" {
+		if err := d.DB.SetConsent(ctx, user.ID, policyVersion); err != nil {
+			slog.Error("api: consent persist failed", slog.Any("err", err))
+		} else if fresh, err := d.DB.GetUserByID(ctx, user.ID); err == nil {
+			user = fresh
+		}
+	}
 
 	// Provision the sandbox agent once (one agent per guest).
 	agent, agentToken, err := d.provisionSandboxAgent(ctx, user, deviceRaw)
@@ -186,11 +220,15 @@ func (d *Deps) guestLogin(w http.ResponseWriter, r *http.Request) {
 	// Always (re)set the device cookie: its value is what binds this
 	// browser to its guest user, whatever the probe found.
 	d.setGuestCookie(w, deviceRaw)
+	// The consent fields ride the payload too (task 248 — same as the
+	// session tail in issueSession).
+	consentAt, consentVersion := consentOf(user)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"token": token,
 		"user": map[string]any{
 			"id": user.ID, "login": user.Login, "name": user.Name,
 			"avatar_url": user.AvatarURL, "kind": user.Kind,
+			"consent_at": consentAt, "consent_policy_version": consentVersion,
 		},
 		"agent_token": agentToken,
 		"agent":       summarize(agent, d.Cfg.InteractionURL(agent.Slug)),

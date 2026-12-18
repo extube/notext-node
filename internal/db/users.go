@@ -6,12 +6,15 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 )
 
 // User is one authenticated person (GitHub identity, or a guest —
 // kind 'guest', owner directive 2026-12-15; guests own exactly one
-// hidden sandbox agent and cannot manage anything).
+// hidden sandbox agent and cannot manage anything). Consent (task 248,
+// compliance P0): the recorded entry consent — NULL until the client
+// sent a consent payload (the web gate, task 247).
 type User struct {
 	ID        string    `json:"id"`
 	GitHubID  int64     `json:"github_id"`
@@ -20,6 +23,10 @@ type User struct {
 	AvatarURL string    `json:"avatar_url"`
 	Kind      string    `json:"kind"` // 'github' | 'guest'
 	CreatedAt time.Time `json:"created_at"`
+	// ConsentAt is nil when the user never sent a consent payload.
+	ConsentAt *time.Time `json:"consent_at,omitempty"`
+	// ConsentPolicyVersion is "" when unset.
+	ConsentPolicyVersion string `json:"consent_policy_version,omitempty"`
 }
 
 // Session is one web login session (sha256 token hash at rest).
@@ -35,15 +42,22 @@ const (
 	UserKindGuest  = "guest"
 )
 
-const userCols = `id, github_id, login, name, avatar_url, kind, created_at`
+const userCols = `id, github_id, login, name, avatar_url, kind, created_at, consent_at, consent_policy_version`
 
 func scanUser(row interface{ Scan(...any) error }) (*User, error) {
 	var u User
 	var createdAt string
-	if err := row.Scan(&u.ID, &u.GitHubID, &u.Login, &u.Name, &u.AvatarURL, &u.Kind, &createdAt); err != nil {
+	var consentAt, consentVersion sql.NullString
+	if err := row.Scan(&u.ID, &u.GitHubID, &u.Login, &u.Name, &u.AvatarURL, &u.Kind, &createdAt,
+		&consentAt, &consentVersion); err != nil {
 		return nil, err
 	}
 	u.CreatedAt = parseTime(createdAt)
+	if consentAt.Valid && consentAt.String != "" {
+		t := parseTime(consentAt.String)
+		u.ConsentAt = &t
+	}
+	u.ConsentPolicyVersion = consentVersion.String
 	return &u, nil
 }
 
@@ -93,6 +107,23 @@ func (d *DB) GetUserByID(ctx context.Context, id string) (*User, error) {
 		return nil, fmt.Errorf("db: get user: %w", err)
 	}
 	return u, nil
+}
+
+// SetConsent records/refreshes the entry consent (task 248, compliance
+// P0): consent_at = now (UTC RFC3339) + the policy version. The web
+// gate (bleak-web task 247) sends the version with every
+// account-creating request; an ABSENT payload never touches the row.
+func (d *DB) SetConsent(ctx context.Context, userID, policyVersion string) error {
+	if strings.TrimSpace(policyVersion) == "" {
+		return fmt.Errorf("db: set consent: empty policy version")
+	}
+	_, err := d.ExecContext(ctx,
+		`UPDATE users SET consent_at = ?, consent_policy_version = ? WHERE id = ?`,
+		nowUTC(), policyVersion, userID)
+	if err != nil {
+		return fmt.Errorf("db: set consent: %w", err)
+	}
+	return nil
 }
 
 // CreateSession stores a session (token hashed at rest).

@@ -46,7 +46,8 @@ func (d *Deps) devLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var body struct {
-		Login string `json:"login"`
+		Login         string `json:"login"`
+		PolicyVersion string `json:"policy_version"`
 	}
 	if !decodeJSON(w, r, &body) {
 		return
@@ -55,6 +56,14 @@ func (d *Deps) devLogin(w http.ResponseWriter, r *http.Request) {
 	if !devLoginRe.MatchString(login) {
 		writeErr(w, http.StatusBadRequest, "invalid_login",
 			"login must be 1-39 letters, digits or hyphens")
+		return
+	}
+	// The entry consent (task 248, compliance P0): the version is
+	// bounded like the OAuth-state one; absent → the row stays untouched.
+	policyVersion := strings.TrimSpace(body.PolicyVersion)
+	if policyVersion != "" && !consentVersionRe.MatchString(policyVersion) {
+		writeErr(w, http.StatusBadRequest, "invalid_consent",
+			"consent policy version must be 1-64 chars [0-9A-Za-z._-]")
 		return
 	}
 	// The display name GitHub would carry: capitalized login (GitHub
@@ -66,6 +75,13 @@ func (d *Deps) devLogin(w http.ResponseWriter, r *http.Request) {
 		slog.Error("api: dev-login user upsert failed", slog.Any("err", err))
 		writeErr(w, http.StatusInternalServerError, "internal", "login failed")
 		return
+	}
+	if policyVersion != "" {
+		if err := d.DB.SetConsent(r.Context(), user.ID, policyVersion); err != nil {
+			slog.Error("api: consent persist failed", slog.Any("err", err))
+		} else if fresh, err := d.DB.GetUserByID(r.Context(), user.ID); err == nil {
+			user = fresh
+		}
 	}
 	d.issueSession(w, r, user)
 }

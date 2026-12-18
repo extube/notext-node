@@ -100,6 +100,9 @@ func NewRouter(d *Deps) http.Handler {
 
 	// Session-scoped management (web harness).
 	mux.Handle("GET /api/me", session(d.getMe))
+	mux.Handle("DELETE /api/me", session(d.deleteMe))
+	mux.Handle("GET /api/me/export", session(d.exportMe))
+	mux.Handle("POST /api/me/consent", session(d.recordConsent))
 	mux.Handle("GET /api/me/agents", session(d.listMyAgents))
 	mux.Handle("POST /api/me/agents", session(d.registerMyAgent))
 	mux.Handle("GET /api/me/agents/slug-available", session(d.slugAvailable))

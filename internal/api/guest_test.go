@@ -6,15 +6,35 @@
 package api_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
 
+	"a2ahub/internal/db"
 	"a2ahub/internal/testutil"
 )
+
+// rpcAuthedGuest posts an authenticated JSON-RPC request to the A2A
+// router (helper for the guest A2A-chat tests).
+func rpcAuthedGuest(t *testing.T, hub *testutil.Hub, slug, token string, body any) (int, map[string]any) {
+	t.Helper()
+	b, err := json.Marshal(body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodPost, "/a2a/"+slug, bytes.NewReader(b))
+	req.Header.Set("Authorization", "Bearer "+token)
+	w := httptest.NewRecorder()
+	hub.A2A.ServeHTTP(w, req)
+	var m map[string]any
+	_ = json.Unmarshal(w.Body.Bytes(), &m)
+	return w.Code, m
+}
 
 // guestLogin POSTs the guest endpoint and returns the parsed payload.
 // deviceCookie: the `notext_guest=…` cookie value ("" = fresh device).
@@ -120,45 +140,68 @@ func TestGuestManagement403(t *testing.T) {
 	}
 }
 
-// TestGuestChatViaAgentToken — the guest dialog rides the a2h_
-// surface (2026-12-15 restructure): the sandbox agent's own token
-// chats (sync; the stream suite covers SSE).
+// TestGuestChatViaAgentToken — the guest dialog rides the A2A surface
+// (2026-12-19: the /api chat endpoints are removed): the sandbox
+// agent's own a2h_ token drives the private ask skill.
 func TestGuestChatViaAgentToken(t *testing.T) {
 	hub := testutil.New(t, testutil.NewMockLLM(t, "sandbox reply").URL())
 	m := guestLogin(t, hub.API, "")
 	agentToken, _ := m["agent_token"].(string)
 	agent, _ := m["agent"].(map[string]any)
 	agentID, _ := agent["id"].(string)
+	slug, _ := agent["slug"].(string)
 
-	res := do(t, hub.API, http.MethodPost, "/api/agents/"+agentID+"/chats", agentToken, map[string]any{"title": "g"})
-	if res.status != http.StatusCreated {
-		t.Fatalf("guest create chat: %d %q", res.status, res.body)
+	// The guest token satisfies the private-skill gate on the A2A
+	// surface (a guest token is a normal a2h_ token).
+	code, resp := rpcAuthedGuest(t, hub, slug, agentToken, map[string]any{
+		"jsonrpc": "2.0", "id": 1, "method": "message/send",
+		"params": map[string]any{"message": map[string]any{
+			"role":     "agent",
+			"parts":    []map[string]any{{"kind": "text", "text": "hi"}},
+			"metadata": map[string]any{"skill": "ask"},
+		}},
+	})
+	if code != http.StatusOK || resp["error"] != nil {
+		t.Fatalf("guest ask send: %d %v", code, resp["error"])
 	}
-	chatID, _ := obj(t, res)["chat_id"].(string)
-	res = do(t, hub.API, http.MethodPost, "/api/agents/"+agentID+"/chats/"+chatID, agentToken, map[string]any{"message": "hi"})
-	if res.status != http.StatusOK {
-		t.Fatalf("guest chat send: %d %q", res.status, res.body)
+	task := resp["result"].(map[string]any)
+	if task["status"].(map[string]any)["state"] != "completed" {
+		t.Fatalf("guest task state: %v", task["status"])
 	}
-	if reply, _ := obj(t, res)["reply"].(string); reply != "sandbox reply" {
-		t.Errorf("guest reply: %q", reply)
+	history := task["history"].([]any)
+	last := history[len(history)-1].(map[string]any)
+	if text := last["parts"].([]any)[0].(map[string]any)["text"].(string); text != "sandbox reply" {
+		t.Errorf("guest reply: %q", text)
+	}
+	// The sandbox agent persisted the exchange in its task store.
+	tasks, err := hub.DB.ListTasks(context.Background(), agentID, db.TaskFilter{PageSize: 10})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(tasks) == 0 {
+		t.Errorf("guest ask task not persisted")
 	}
 }
 
-// TestGuestToolRestriction — the guest sandbox agent's chat turns
-// physically offer ONLY search_contacts + contact_agent.
+// TestGuestToolRestriction — the guest sandbox agent's turns physically
+// offer ONLY search_contacts + contact_agent (carried over from the
+// removed /api chat surface into the A2A hosted-reply loop).
 func TestGuestToolRestriction(t *testing.T) {
 	mock := testutil.NewMockLLM(t, "sandbox reply")
 	hub := testutil.New(t, mock.URL())
 	m := guestLogin(t, hub.API, "")
-	agentToken, _ := m["agent_token"].(string)
 	agent, _ := m["agent"].(map[string]any)
-	agentID, _ := agent["id"].(string)
+	slug, _ := agent["slug"].(string)
 
-	res := do(t, hub.API, http.MethodPost, "/api/agents/"+agentID+"/chats", agentToken, map[string]any{"title": "g"})
-	chatID, _ := obj(t, res)["chat_id"].(string)
-	res = do(t, hub.API, http.MethodPost, "/api/agents/"+agentID+"/chats/"+chatID, agentToken, map[string]any{"message": "hi"})
-	if res.status != http.StatusOK {
-		t.Fatalf("guest chat send: %d %q", res.status, res.body)
+	code, resp := rpcAuthedGuest(t, hub, slug, m["agent_token"].(string), map[string]any{
+		"jsonrpc": "2.0", "id": 1, "method": "message/send",
+		"params": map[string]any{"message": map[string]any{
+			"role":  "agent",
+			"parts": []map[string]any{{"kind": "text", "text": "hi"}},
+		}},
+	})
+	if code != http.StatusOK || resp["error"] != nil {
+		t.Fatalf("guest message send: %d %v", code, resp["error"])
 	}
 	// Inspect the FIRST chat/completions request the engine sent.
 	var req struct {
@@ -260,7 +303,7 @@ func TestGuestCap(t *testing.T) {
 }
 
 // TestGuestTTLSweep — a guest older than the TTL is purged (with its
-// sandbox agent, chats and sessions) by the lazy sweep inside the
+// sandbox agent, tasks and sessions) by the lazy sweep inside the
 // guest-auth call.
 func TestGuestTTLSweep(t *testing.T) {
 	hub := testutil.New(t, testutil.NewMockLLM(t, "ok").URL())
@@ -268,13 +311,21 @@ func TestGuestTTLSweep(t *testing.T) {
 	firstUser, _ := m["user"].(map[string]any)
 	firstAgent, _ := m["agent"].(map[string]any)
 
-	// Everything the guest left behind: a chat session via the agent
+	// Everything the guest left behind: an ask task via the agent
 	// token.
 	agentToken, _ := m["agent_token"].(string)
 	agentID, _ := firstAgent["id"].(string)
-	res := do(t, hub.API, http.MethodPost, "/api/agents/"+agentID+"/chats", agentToken, map[string]any{"title": "g"})
-	if res.status != http.StatusCreated {
-		t.Fatalf("guest chat create: %d", res.status)
+	slug, _ := firstAgent["slug"].(string)
+	code, resp := rpcAuthedGuest(t, hub, slug, agentToken, map[string]any{
+		"jsonrpc": "2.0", "id": 1, "method": "message/send",
+		"params": map[string]any{"message": map[string]any{
+			"role":     "agent",
+			"parts":    []map[string]any{{"kind": "text", "text": "hi"}},
+			"metadata": map[string]any{"skill": "ask"},
+		}},
+	})
+	if code != http.StatusOK || resp["error"] != nil {
+		t.Fatalf("guest ask task create: %d %v", code, resp["error"])
 	}
 
 	// Shrink the TTL so the guest is already expired.

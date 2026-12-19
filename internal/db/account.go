@@ -92,20 +92,6 @@ type ExportContact struct {
 	UpdatedAt string `json:"updated_at"`
 }
 
-type ExportConversation struct {
-	ID        string          `json:"id"`
-	Kind      string          `json:"kind"`
-	Title     string          `json:"title"`
-	CreatedAt string          `json:"created_at"`
-	Messages  []ExportMessage `json:"messages"`
-}
-
-type ExportMessage struct {
-	Seq     int    `json:"seq"`
-	Role    string `json:"role"`
-	Content string `json:"content"`
-}
-
 type ExportTask struct {
 	ID        string          `json:"id"`
 	SkillID   string          `json:"skill_id"`
@@ -122,19 +108,18 @@ type ExportTaskMsg struct {
 }
 
 type ExportAgent struct {
-	ID            string               `json:"id"`
-	Slug          string               `json:"slug"`
-	Name          string               `json:"name"`
-	Description   string               `json:"description"`
-	Language      string               `json:"primary_language"`
-	Status        string               `json:"status"`
-	URLMode       string               `json:"url_mode"`
-	CreatedAt     string               `json:"created_at"`
-	Files         []ExportFile         `json:"files"`
-	Profiles      []ExportProfile      `json:"profiles"`
-	Contacts      []ExportContact      `json:"contacts"`
-	Conversations []ExportConversation `json:"conversations"`
-	Tasks         []ExportTask         `json:"tasks"`
+	ID          string          `json:"id"`
+	Slug        string          `json:"slug"`
+	Name        string          `json:"name"`
+	Description string          `json:"description"`
+	Language    string          `json:"primary_language"`
+	Status      string          `json:"status"`
+	URLMode     string          `json:"url_mode"`
+	CreatedAt   string          `json:"created_at"`
+	Files       []ExportFile    `json:"files"`
+	Profiles    []ExportProfile `json:"profiles"`
+	Contacts    []ExportContact `json:"contacts"`
+	Tasks       []ExportTask    `json:"tasks"`
 	// Tokens: ids + created_at ONLY — no hashes, no plaintext (the
 	// plaintext was never stored; hashes are not portable data).
 	Tokens []ExportToken `json:"tokens"`
@@ -187,9 +172,6 @@ func (d *DB) ExportUserAccount(ctx context.Context, userID string) (*ExportAccou
 			return nil, nil, err
 		}
 		if ea.Contacts, err = d.exportContacts(ctx, a.ID); err != nil {
-			return nil, nil, err
-		}
-		if ea.Conversations, err = d.exportConversations(ctx, a.ID); err != nil {
 			return nil, nil, err
 		}
 		if ea.Tasks, err = d.exportTasks(ctx, a.ID); err != nil {
@@ -257,69 +239,13 @@ func (d *DB) exportContacts(ctx context.Context, agentID string) ([]ExportContac
 	return out, rows.Err()
 }
 
-func (d *DB) exportConversations(ctx context.Context, agentID string) ([]ExportConversation, error) {
-	rows, err := d.QueryContext(ctx,
-		`SELECT id, kind, title, created_at FROM conversations WHERE agent_id = ? ORDER BY created_at`, agentID)
-	if err != nil {
-		return nil, fmt.Errorf("db: export conversations: %w", err)
-	}
-	// The connection pool may be size 1 — collect the parent rows FIRST
-	// (close the result set) and only then fetch the messages.
-	type convRow struct {
-		id, kind, title, createdAt string
-	}
-	var convs []convRow
-	for rows.Next() {
-		var c convRow
-		if err := rows.Scan(&c.id, &c.kind, &c.title, &c.createdAt); err != nil {
-			rows.Close()
-			return nil, fmt.Errorf("db: export conversations: %w", err)
-		}
-		convs = append(convs, c)
-	}
-	if err := rows.Err(); err != nil {
-		rows.Close()
-		return nil, fmt.Errorf("db: export conversations: %w", err)
-	}
-	rows.Close()
-	out := make([]ExportConversation, 0, len(convs))
-	for _, c := range convs {
-		msgs, err := d.exportConversationMessages(ctx, c.id)
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, ExportConversation{
-			ID: c.id, Kind: c.kind, Title: c.title, CreatedAt: c.createdAt, Messages: msgs,
-		})
-	}
-	return out, nil
-}
-
-func (d *DB) exportConversationMessages(ctx context.Context, conversationID string) ([]ExportMessage, error) {
-	rows, err := d.QueryContext(ctx,
-		`SELECT seq, role, content FROM conversation_messages WHERE conversation_id = ? ORDER BY seq`, conversationID)
-	if err != nil {
-		return nil, fmt.Errorf("db: export conversation messages: %w", err)
-	}
-	defer rows.Close()
-	out := []ExportMessage{}
-	for rows.Next() {
-		var m ExportMessage
-		if err := rows.Scan(&m.Seq, &m.Role, &m.Content); err != nil {
-			return nil, fmt.Errorf("db: export conversation messages: %w", err)
-		}
-		out = append(out, m)
-	}
-	return out, rows.Err()
-}
-
+// Same pool discipline as exportTasks: parent rows first.
 func (d *DB) exportTasks(ctx context.Context, agentID string) ([]ExportTask, error) {
 	rows, err := d.QueryContext(ctx,
 		`SELECT id, skill_id, state, status_msg, created_at FROM tasks WHERE agent_id = ? ORDER BY created_at`, agentID)
 	if err != nil {
 		return nil, fmt.Errorf("db: export tasks: %w", err)
 	}
-	// Same pool discipline as exportConversations: parent rows first.
 	type taskRow struct {
 		id, skillID, state, statusMsg, createdAt string
 	}

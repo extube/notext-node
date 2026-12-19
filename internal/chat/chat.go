@@ -12,7 +12,6 @@ import (
 	"strings"
 	"sync"
 
-	"a2ahub/internal/db"
 	"a2ahub/internal/llm"
 	"a2ahub/internal/skills"
 )
@@ -58,6 +57,10 @@ type Options struct {
 	// reported `usage`, an estimate otherwise (the script-aware
 	// estimator of budget.go). nil = not metered.
 	Usage func(promptTokens, completionTokens int64)
+	// MaxToolRounds caps the tool-use loop rounds (0 = the default 3).
+	// The ask skill loop (discovery → bonds → about → contacts) needs
+	// more rounds than a regular chat and raises it.
+	MaxToolRounds int
 }
 
 // Run generates one reply (no topic guardrails). It returns the final
@@ -88,9 +91,13 @@ func (e *Engine) runLLM(ctx context.Context, o Options) (string, error) {
 	msgs = append(msgs, TrimHistoryMessages(o.History, e.MaxCtxTokens)...)
 
 	repaired := false
+	maxRounds := o.MaxToolRounds
+	if maxRounds <= 0 {
+		maxRounds = maxToolRounds
+	}
 	for round := 0; ; round++ {
 		req := llm.ChatRequest{Model: "", Messages: msgs, MaxTokens: e.MaxTokens}
-		if o.Tools != nil && round < maxToolRounds {
+		if o.Tools != nil && round < maxRounds {
 			req.Tools = o.Tools
 		}
 		reply, err := e.LLM.Chat(ctx, req)
@@ -233,9 +240,13 @@ func (e *Engine) runLLMStream(ctx context.Context, o Options, h StreamHandler) (
 	msgs = append(msgs, TrimHistoryMessages(o.History, e.MaxCtxTokens)...)
 
 	repaired := false
+	maxRounds := o.MaxToolRounds
+	if maxRounds <= 0 {
+		maxRounds = maxToolRounds
+	}
 	for round := 0; ; round++ {
 		req := llm.ChatRequest{Model: "", Messages: msgs, MaxTokens: e.MaxTokens}
-		if o.Tools != nil && round < maxToolRounds {
+		if o.Tools != nil && round < maxRounds {
 			req.Tools = o.Tools
 		}
 		reply, err := e.LLM.ChatStream(ctx, req, h.Delta)
@@ -282,39 +293,6 @@ func (e *Engine) runLLMStream(ctx context.Context, o Options, h StreamHandler) (
 			}
 		}
 	}
-}
-
-// HistoryFromConversation converts stored chat messages to LLM history.
-// role: user → user, agent → assistant (with tool_calls when stored),
-// tool → tool (with tool_call_id from metadata).
-func HistoryFromConversation(msgs []db.ConversationMessage) []llm.Message {
-	out := make([]llm.Message, 0, len(msgs))
-	for _, m := range msgs {
-		switch m.Role {
-		case "user":
-			out = append(out, llm.Message{Role: "user", Content: m.Content})
-		case "agent":
-			assistant := llm.Message{Role: "assistant", Content: m.Content}
-			if m.Metadata != "" {
-				var meta struct {
-					ToolCalls []llm.ToolCall `json:"tool_calls"`
-				}
-				if json.Unmarshal([]byte(m.Metadata), &meta) == nil && len(meta.ToolCalls) > 0 {
-					assistant.ToolCalls = meta.ToolCalls
-				}
-			}
-			out = append(out, assistant)
-		case "tool":
-			var meta struct {
-				ToolCallID string `json:"tool_call_id"`
-			}
-			if m.Metadata != "" {
-				_ = json.Unmarshal([]byte(m.Metadata), &meta)
-			}
-			out = append(out, llm.Message{Role: "tool", ToolCallID: meta.ToolCallID, Content: m.Content})
-		}
-	}
-	return out
 }
 
 // MetadataForToolCalls serializes an assistant tool-call turn for storage.

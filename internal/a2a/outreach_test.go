@@ -51,6 +51,36 @@ func obj(t *testing.T, body []byte) map[string]any {
 	return m
 }
 
+// sendTask posts a plain A2A message/send to the tenant and returns the
+// completed task (the /api chat surface was removed 2026-12-19).
+func sendTask(t *testing.T, hub *testutil.Hub, path, text string) (int, map[string]any) {
+	t.Helper()
+	code, resp := send(t, hub.A2A, path, map[string]any{
+		"role":  "agent",
+		"parts": []map[string]any{{"kind": "text", "text": text}},
+	})
+	if code != http.StatusOK || resp["error"] != nil {
+		t.Fatalf("a2a send %s: %d %v", path, code, resp["error"])
+	}
+	return code, resp["result"].(map[string]any)
+}
+
+// lastReply extracts the last agent-role text of a task.
+func lastReply(task map[string]any) string {
+	history, _ := task["history"].([]any)
+	for i := len(history) - 1; i >= 0; i-- {
+		m := history[i].(map[string]any)
+		if m["role"] != "agent" {
+			continue
+		}
+		parts, _ := m["parts"].([]any)
+		if len(parts) > 0 {
+			return parts[0].(map[string]any)["text"].(string)
+		}
+	}
+	return ""
+}
+
 // toolCallJSON builds one canned tool call.
 func toolCallJSON(id, name, args string) testutil.ToolCall {
 	return testutil.MakeToolCall(id, name, args)
@@ -72,20 +102,16 @@ func TestContactAgentEndToEndAndNoReEntry(t *testing.T) {
 		"Great, rusty is open and here is the plan.",
 	)
 	hub := testutil.New(t, mock.URL())
-	aID, aTok := registerViaAPI(t, hub, "alice", "")
+	aID, _ := registerViaAPI(t, hub, "alice", "")
 	rID, _ := registerViaAPI(t, hub, "rusty", "")
 
-	chat := do(t, hub.API, http.MethodPost, "/api/agents/"+aID+"/chats", aTok, map[string]any{"title": "outreach"})
-	cid, _ := obj(t, chat.body)["chat_id"].(string)
-	res := do(t, hub.API, http.MethodPost, "/api/agents/"+aID+"/chats/"+cid, aTok,
-		map[string]any{"message": "please find me a rust mentor"})
-	if res.status != http.StatusOK {
-		t.Fatalf("chat: %d %q", res.status, res.body)
-	}
-	if reply, _ := obj(t, res.body)["reply"].(string); reply != "Great, rusty is open and here is the plan." {
+	// The user's request reaches alice over the A2A surface (the /api
+	// chat endpoints are removed 2026-12-19): a plain message/send →
+	// alice's hosted reply loop, whose tools include contact_agent.
+	_, task := sendTask(t, hub, "/a2a/alice", "please find me a rust mentor")
+	if reply := lastReply(task); reply != "Great, rusty is open and here is the plan." {
 		t.Fatalf("reply: %q", reply)
 	}
-
 	// The ping-pong attempt was blocked: the guardrail error reached the
 	// RECEIVER's LLM as a tool result.
 	blocked := false

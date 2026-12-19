@@ -147,6 +147,12 @@ type Sender interface {
 	// reply text plus the caller-side task id (for task_id
 	// continuation). taskID continues a previous dialogue when set.
 	SendMessage(ctx context.Context, cc *CallContext, targetSlug, text, taskID string) (reply, newTaskID string, err error)
+	// SendMessageSkill invokes one PUBLIC skill (about / get_bonds /
+	// get_contacts / search_contacts / networking) on the target agent
+	// over A2A: it sends a skill message, waits for the completed task
+	// and returns the target's answer (the skill artifact JSON when one
+	// is attached, else the reply text) plus the caller-side task id.
+	SendMessageSkill(ctx context.Context, cc *CallContext, targetSlug, skill, argsJSON string) (answer, newTaskID string, err error)
 }
 
 // contactAgentArgs is the contact_agent tool call payload.

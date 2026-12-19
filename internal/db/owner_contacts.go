@@ -81,7 +81,10 @@ func (d *DB) ListOwnerContacts(ctx context.Context, agentID string) ([]OwnerCont
 		return nil, fmt.Errorf("db: list owner contacts: %w", err)
 	}
 	defer rows.Close()
-	var out []OwnerContact
+	// make() — not `var out []OwnerContact`: a nil slice marshals as
+	// `"contacts":null`, breaking the {contacts: array} contract for
+	// consumers (the web client crashed on the null — bug 2026-12-18)
+	out := make([]OwnerContact, 0)
 	for rows.Next() {
 		c, err := scanOwnerContact(rows)
 		if err != nil {

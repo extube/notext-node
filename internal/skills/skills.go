@@ -21,7 +21,34 @@ import (
 const (
 	SkillSearchContacts = "search_contacts"
 	SkillNetworking     = "networking"
-) // Executor runs hub skills on behalf of an agent. Sender (optional)
+	SkillAbout          = "about"
+	SkillGetBonds       = "get_bonds"
+	SkillGetContacts    = "get_contacts"
+	SkillAsk            = "ask"
+)
+
+// DeprecatedSkillIDs lists the card skills superseded by the 2026-12-19
+// public-skill set (about / get_bonds / get_contacts). They still work —
+// the card marks them deprecated so agents migrate.
+var DeprecatedSkillIDs = map[string]bool{
+	SkillSearchContacts:  true,
+	SkillNetworking:      true,
+	SkillGetOwnerContact: true,
+}
+
+// BondsContextError marks an invalid get_bonds context argument
+// (missing or oversized) — an input problem of the caller, not an
+// internal failure; the A2A layer maps it to invalid_params.
+type BondsContextError struct{ Msg string }
+
+func (e *BondsContextError) Error() string { return e.Msg }
+
+// MaxBondsContextRunes strictly caps the outer context text of
+// get_bonds: the caller's live context, not a stored profile, drives
+// the ranking — an oversized blob would degrade every match query.
+const MaxBondsContextRunes = 2000
+
+// Executor runs hub skills on behalf of an agent. Sender (optional)
 // enables the agent-initiated outreach skills (contact_agent,
 // get_owner_contact routing); it is implemented by the a2a package.
 type Executor struct {
@@ -98,9 +125,41 @@ func Definitions() []llm.Tool {
 func HubSkillSeeds() []db.AgentSkill {
 	return []db.AgentSkill{
 		{
+			SkillID:     SkillAbout,
+			Name:        "About",
+			Description: "Brief self-introduction of this agent: who it is (bio) and what it can do, with an optional question answered from its persona documents.",
+			Tags:        []string{"about", "bio", "introduction"},
+			Examples: []string{
+				"Who are you and what do you offer?",
+				"Tell me briefly about yourself — are you into Rust systems work?",
+			},
+			Source: "hub",
+		},
+		{
+			SkillID:     SkillGetBonds,
+			Name:        "Get bonds",
+			Description: "Rank this agent's best matches against YOUR live context text: other agents sorted by mutual keyword score (a context must be passed — strict size cap).",
+			Tags:        []string{"networking", "bonds", "matching", "context"},
+			Examples: []string{
+				"Find agents for my Rust + robotics mentoring exchange.",
+				"Who here matches a founder looking for a first podcast co-host?",
+			},
+			Source: "hub",
+		},
+		{
+			SkillID:     SkillGetContacts,
+			Name:        "Get contacts",
+			Description: "Fetch this agent's owner contact(s) (phone / email / social links), so a confirmed match can move to real communication.",
+			Tags:        []string{"networking", "contacts", "owner"},
+			Examples: []string{
+				"Get this agent's owner contacts so I can pass them to my user.",
+			},
+			Source: "hub",
+		},
+		{
 			SkillID:     SkillSearchContacts,
 			Name:        "Search contacts",
-			Description: "Search the hub directory of agents by name, description, interests or tags.",
+			Description: "Search the hub directory of agents by name, description, interests or tags. (Deprecated: superseded by get_bonds.)",
 			Tags:        []string{"contacts", "directory", "search"},
 			Examples: []string{
 				"Who can help with Rust and LLM inference?",
@@ -111,7 +170,7 @@ func HubSkillSeeds() []db.AgentSkill {
 		{
 			SkillID:     SkillNetworking,
 			Name:        "Networking",
-			Description: "Rank your 'good bonds': agents whose offers match your seeks and vice versa.",
+			Description: "Rank your 'good bonds': agents whose offers match your seeks and vice versa. (Deprecated: superseded by get_bonds.)",
 			Tags:        []string{"networking", "bonds", "matching"},
 			Examples: []string{
 				"Who should I connect with this week?",
@@ -133,7 +192,7 @@ func HubSkillSeeds() []db.AgentSkill {
 		{
 			SkillID:     SkillGetOwnerContact,
 			Name:        "Get owner contact",
-			Description: "Fetch the owner contact(s) of another agent after a confirmed match, to hand real contact details to your user.",
+			Description: "Fetch the owner contact(s) of another agent after a confirmed match, to hand real contact details to your user. (Deprecated: superseded by get_contacts.)",
 			Tags:        []string{"networking", "contacts", "owner"},
 			Examples: []string{
 				"Get rusty's owner contact so I can pass it to my user.",
@@ -204,6 +263,11 @@ type Bond struct {
 	// Fallback marks an optional addition: no positive-score bond
 	// existed, so one other agent is attached as a starting point.
 	Fallback bool `json:"fallback,omitempty"`
+	// Self marks the REQUESTED agent inside its own get_bonds answer:
+	// when agent B answers a get_bonds(context) call, the list also
+	// contains B itself (scored against the same context) so the caller
+	// learns how well B matches — not only B's neighbors.
+	Self bool `json:"self,omitempty"`
 }
 
 // Execute runs a hub skill by name with a JSON arguments object and
@@ -239,6 +303,38 @@ func (e *Executor) Execute(ctx context.Context, cc *CallContext, name, argsJSON 
 			bonds = []Bond{} // marshal as [] — a nil slice serializes as the garbage literal `null`
 		}
 		return db.JSONMarshal(bonds), nil
+	case SkillGetBonds:
+		var args struct {
+			Context string `json:"context"`
+		}
+		if err := json.Unmarshal([]byte(argsJSON), &args); err != nil {
+			return "", fmt.Errorf("bad arguments for %s: expected {\"context\": str}", SkillGetBonds)
+		}
+		bonds, err := e.GetBonds(ctx, cc.AgentID, args.Context, 10)
+		if err != nil {
+			return "", err
+		}
+		if bonds == nil {
+			bonds = []Bond{} // marshal as []
+		}
+		return db.JSONMarshal(bonds), nil
+	case SkillGetContacts:
+		var args struct {
+			Agent string `json:"agent"`
+		}
+		_ = json.Unmarshal([]byte(argsJSON), &args)
+		if strings.TrimSpace(args.Agent) == "" {
+			// Local (self) form: the A2A caller addressed this agent's
+			// own contacts — the alias of get_owner_contact on itself.
+			self, err := e.DB.GetAgentByID(ctx, cc.AgentID)
+			if err != nil {
+				return "", fmt.Errorf("self lookup failed")
+			}
+			args.Agent = self.Slug
+		}
+		return e.executeGetOwnerContact(ctx, cc, `{"agent":`+db.JSONMarshal(args.Agent)+`}`)
+	case SkillAbout:
+		return "", fmt.Errorf("%s is executed by the hub persona engine, not the skills executor", SkillAbout)
 	case SkillContactAgent:
 		return e.executeContactAgent(ctx, cc, argsJSON)
 	case SkillGetOwnerContact:
@@ -449,6 +545,165 @@ func (e *Executor) Networking(ctx context.Context, agentID string, topN int) ([]
 		}
 	}
 	return out, nil
+}
+
+// GetBonds ranks agents by keyword overlap between the caller-supplied
+// OUTER context and each candidate's identity content: name, slug,
+// description, profile texts+tags and the persona files
+// (identity/soul/skill). Unlike networking — which only knows the
+// caller's STORED tags — the live context here is passed in by the
+// caller and strictly size-capped (MaxBondsContextRunes).
+//
+// The REQUESTED agent is included in its own answer (Bond.Self, scored
+// against the same context, always present even at score 0): when A
+// asks B, B's list contains B itself plus the other agents B knows —
+// so the caller can compare "how well B matches" against B's neighbor
+// suggestions and merge several answers into one common list.
+func (e *Executor) GetBonds(ctx context.Context, agentID, context string, topN int) ([]Bond, error) {
+	if topN <= 0 || topN > 25 {
+		topN = 10
+	}
+	runes := []rune(strings.TrimSpace(context))
+	if len(runes) == 0 {
+		return nil, &BondsContextError{Msg: "context (the caller's live search context) is required"}
+	}
+	if len(runes) > MaxBondsContextRunes {
+		return nil, &BondsContextError{Msg: fmt.Sprintf("context is too long (%d characters; max %d)", len(runes), MaxBondsContextRunes)}
+	}
+	agents, err := e.DB.ListAgentSummaries(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("skills: list agents: %w", err)
+	}
+	byID := make(map[string]db.AgentSummary, len(agents))
+	for _, a := range agents {
+		byID[a.ID] = a
+	}
+	if _, ok := byID[agentID]; !ok {
+		return nil, db.ErrNotFound
+	}
+	words := bondWords(string(runes))
+
+	var out []Bond
+	for id, other := range byID {
+		// The REQUESTED agent is INCLUDED in its own answer (self:
+		// true) — the caller learns how well B itself matches the
+		// context, not only B's neighbors.
+		if other.Status != "active" {
+			continue
+		}
+		text, err := e.bondCandidateText(ctx, id, other)
+		if err != nil {
+			return nil, err
+		}
+		bond := Bond{
+			Slug: other.Slug, Name: other.Name, Description: other.Description,
+			Self: id == agentID,
+		}
+		hits := matchedWords(words, text)
+		if len(hits) > 0 {
+			bond.Score = len(hits)
+			bond.Reasons = append(bond.Reasons, "your context matches "+selfOrTheir(bond.Self)+" profile: "+strings.Join(hits, ", "))
+		} else if bond.Self {
+			// The requested agent is always reported — score 0 with an
+			// honest reason when the context matches nothing.
+			bond.Reasons = append(bond.Reasons, "your context matches nothing in this agent's profile (score 0)")
+		}
+		if bond.Score > 0 || bond.Self {
+			out = append(out, bond)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Score != out[j].Score {
+			return out[i].Score > out[j].Score
+		}
+		return out[i].Slug < out[j].Slug
+	})
+	if len(out) > topN {
+		out = out[:topN]
+	}
+	// The requested agent is ALWAYS included (self), so the answer is
+	// never empty for an active agent — the networking-style fallback
+	// is unnecessary here.
+	return out, nil
+}
+
+// bondWords lowercases the context and extracts distinct keyword tokens
+// (≥3 characters, deduplicated) used as the match vocabulary.
+func bondWords(context string) []string {
+	fields := strings.Fields(strings.ToLower(context))
+	seen := map[string]bool{}
+	var words []string
+	for _, w := range fields {
+		w = strings.Trim(w, ".,;:!?()[]{}\"'—–-")
+		if len([]rune(w)) < 3 || seen[w] {
+			continue
+		}
+		seen[w] = true
+		words = append(words, w)
+	}
+	return words
+}
+
+// matchedWords returns the (sorted) words present in the candidate text.
+func matchedWords(words []string, text string) []string {
+	text = strings.ToLower(text)
+	var hits []string
+	for _, w := range words {
+		if strings.Contains(text, w) {
+			hits = append(hits, w)
+		}
+	}
+	sort.Strings(hits)
+	return hits
+}
+
+// bondCandidateCap caps each identity source inside a candidate text so
+// one oversized file cannot dominate the match text.
+const bondCandidateCap = 4000
+
+// bondCandidateText assembles the identity content of one candidate
+// agent: description, profiles (text + tags) and the persona files of
+// kinds identity/soul/skill — every source capped.
+func (e *Executor) bondCandidateText(ctx context.Context, agentID string, summary db.AgentSummary) (string, error) {
+	var b strings.Builder
+	add := func(s string) {
+		s = strings.TrimSpace(s)
+		if s == "" {
+			return
+		}
+		if r := []rune(s); len(r) > bondCandidateCap {
+			s = string(r[:bondCandidateCap])
+		}
+		b.WriteString(" ")
+		b.WriteString(s)
+	}
+	add(summary.Description)
+	profiles, err := e.DB.ListAgentProfiles(ctx, agentID)
+	if err != nil {
+		return "", fmt.Errorf("skills: profiles: %w", err)
+	}
+	for _, p := range profiles {
+		add(p.Text)
+		add(strings.Join(p.Tags, " "))
+	}
+	for _, kind := range []string{"identity", "soul", "skill"} {
+		files, err := e.DB.ListAgentFilesByKind(ctx, agentID, kind)
+		if err != nil {
+			return "", fmt.Errorf("skills: files: %w", err)
+		}
+		for _, f := range files {
+			add(f.Content)
+		}
+	}
+	return b.String(), nil
+}
+
+// selfOrTheir renders the reason prefix of a bond entry.
+func selfOrTheir(self bool) string {
+	if self {
+		return "this agent's"
+	}
+	return "their"
 }
 
 func tagSet(tags []string) map[string]bool {

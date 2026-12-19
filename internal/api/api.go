@@ -35,11 +35,6 @@ type Deps struct {
 	// guestLimiter rate-limits POST /api/auth/guest with its own,
 	// stricter budget (one guest flow cannot exhaust the auth limiter).
 	guestLimiter *limiter
-
-	// StreamHeartbeat overrides the SSE heartbeat cadence of the
-	// streaming chat endpoint (pass 4; zero → the ~15s default — set by
-	// tests to observe heartbeats quickly).
-	StreamHeartbeat time.Duration
 }
 
 // NewRouter returns the /api mux. Public routes (registration, directory,
@@ -86,16 +81,12 @@ func NewRouter(d *Deps) http.Handler {
 	add("GET /api/agents/{id}/prompt", d.getPrompt)
 	add("POST /api/agents/{id}/profiles", d.postProfile)
 	add("GET /api/agents/{id}/profiles", d.listProfiles)
-	add("POST /api/agents/{id}/chats", d.createChat)
-	add("GET /api/agents/{id}/chats", d.listChats)
-	add("GET /api/agents/{id}/chats/{chat_id}", d.getChat)
-	add("POST /api/agents/{id}/chats/{chat_id}", d.postChat)
-	add("DELETE /api/agents/{id}/chats/{chat_id}", d.deleteChat)
-	// ALL chatting is the a2h_ agent surface (owner directive
-	// 2026-12-15, endpoint-space restructure): the SSE stream moved out
-	// of the session zone — the agent token IS the chat credential,
-	// UI-independent (any future harness can drive the agent).
-	add("POST /api/agents/{id}/chats/{chat_id}/messages/stream", d.postChatStream)
+	// ALL interaction moved to the A2A surface (owner directive
+	// 2026-12-19): the /api chat endpoints are REMOVED — hub-hosted
+	// agents are driven exclusively through POST /a2a/{slug} with the
+	// private ask skill (a2h_ token), sync message/send + SSE
+	// message/stream; dialogue history lives in the task store
+	// (tasks/list ?contextId= + tasks/get).
 	add("GET /api/agents/{id}/contacts", d.getContacts)
 
 	// Session-scoped management (web harness).
@@ -112,7 +103,6 @@ func NewRouter(d *Deps) http.Handler {
 	mux.Handle("GET /api/me/agents/{id}/tokens", session(d.listAgentTokens))
 	mux.Handle("DELETE /api/me/agents/{id}/tokens/{token_id}", session(d.revokeAgentToken))
 	mux.Handle("GET /api/me/agents/{id}/contacts", session(d.listMyAgentContacts))
-	mux.Handle("POST /api/me/agents/{id}/chats/{chat_id}/messages/stream", session(d.postChatStream))
 	mux.Handle("POST /api/me/agents/{id}/contacts", session(d.createMyAgentContact))
 	mux.Handle("PUT /api/me/agents/{id}/contacts/{contact_id}", session(d.updateMyAgentContact))
 	mux.Handle("DELETE /api/me/agents/{id}/contacts/{contact_id}", session(d.deleteMyAgentContact))

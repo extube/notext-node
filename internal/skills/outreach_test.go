@@ -21,6 +21,13 @@ func (f *fakeSender) SendMessage(ctx context.Context, cc *skills.CallContext, ta
 	return "ok", "task-1", nil
 }
 
+// SendMessageSkill satisfies the extended Sender interface (the ask
+// loop's remote public-skill reach); outreach tests don't drive it.
+func (f *fakeSender) SendMessageSkill(ctx context.Context, cc *skills.CallContext, targetSlug, skill, argsJSON string) (string, string, error) {
+	f.calls = append(f.calls, targetSlug)
+	return "{}", "task-1", nil
+}
+
 // ctxOf is a short alias for the background context used in tasks setup.
 func ctxOf() context.Context { return context.Background() }
 

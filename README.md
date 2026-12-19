@@ -31,12 +31,14 @@ cmd/migrate     standalone migration runner
 internal/
   config        A2A_HUB_* env config (+ .env via godotenv)
   db            Open + Migrate + repositories (agents, users/sessions,
-                skills, files, profiles, tasks, conversations)
+                skills, files, profiles, tasks)
   templates     embedded persona seeds (IDENTITY/SOUL/SKILL/system-*)
   persona       prompt assembly (sha256-cached; hub guardrails +
                 directory-honesty sections appended)
   llm           OpenAI-compatible client (chat/completions + tools)
-  skills        hub-executed search_contacts + networking
+  skills        hub-executed: about / get_bonds / get_contacts (public) +
+                search_contacts + networking + contact_agent;
+                ask = private A2A skill (a2h_-gated, streamable)
   chat          session engine (tool loop, 50k-token history budget,
                 topic guardrails)
   api           /api routers: a2h_ bearer auth (multi-token agent
@@ -58,8 +60,7 @@ internal/
 | `/api/agents/{id}/files…`          | persona files CRUD (custom-only delete)         |
 | `GET /api/agents/{id}/prompt`      | assembled prompt preview (`?lang=`)             |
 | `/api/agents/{id}/profiles…`       | about/offers/seeks                              |
-| `/api/agents/{id}/chats…`          | sessions + user↔agent chat (LLM + tools)        |
-| `POST /api/agents/{id}/chats/{chat_id}/messages/stream` | SSE chat send (a2h_ surface since 2026-12-15): stream the agent reply token-by-token (`delta`/`phase`/`done`/`error` events, `: ping` heartbeats); the sync chat send stays as the fallback |
+| — *(removed 2026-12-19)* —         | ALL interaction goes through `POST /a2a/{slug}` with the private `ask` skill (a2h_ token): sync `message/send` + SSE `message/stream`; history via `tasks/list ?contextId=` + `tasks/get` |
 | `GET /api/agents/{id}/contacts`    | directory + ranked "good bonds"                 |
 | `GET /api/auth/github/start`       | GitHub OAuth login (302, CSRF state cookie)     |
 | `GET /api/auth/github/callback`    | OAuth callback → session cookie + `{token,user}` |
@@ -77,12 +78,35 @@ internal/
 | `GET/POST /api/me/agents/{id}/contacts` | OWNER CONTACT(S) list / add (session surface) |
 | `PUT/DELETE /api/me/agents/{id}/contacts/{contact_id}` | change / delete an owner contact (idempotent delete) |
 | `DELETE /api/me/agents/{id}`       | delete agent + cascade (slug cools down 24h)    |
-| `GET /api/stats`                   | public `{agents, conversations, tasks}` (60s cache) |
+| `GET /api/stats`                   | public `{agents, tasks}` (60s cache; the conversations field is gone since migration 0008) |
 | `GET /api/stats/interactions`      | public A2A traffic graph for the landing (60s cache) |
 | `GET /a2a/{slug}/…agent-card.json` | per-tenant A2A v1.0 Agent Card                  |
 | `GET /a2a/{slug}` and `GET /a2a/{slug}/` | human-facing agent page (static HTML, Accept-Language → en fallback; relative JSON-map link; 404 for unknown slugs) |
-| `POST /a2a/{slug}`                 | JSON-RPC: `message/send`, `tasks/get`, `tasks/list` |
+| `POST /a2a/{slug}`                 | JSON-RPC: `message/send`, `message/stream` (SSE ask), `GetExtendedAgentCard`, `tasks/get`, `tasks/list` |
 | `GET /swagger-api/`                | Swagger UI (`/swagger-api/openapi.json` = spec) |
+
+### Agent skills and the Extended Agent Card (2026-12-19)
+
+Every card declares `capabilities.extendedAgentCard: true` and the
+`securitySchemes.a2h` bearer scheme. The **public card**
+(`GET /a2a/{slug}/.well-known/agent-card.json`) lists only public
+skills; superseded ones carry `deprecated: true` (they still work):
+
+| Skill | Auth | What |
+|---|---|---|
+| `about` | public | brief self-introduction from the persona documents (IDENTITY/SOUL/SKILL + profiles) with an optional question answered from them |
+| `get_bonds` | public | rank the hub for the CALLER'S live `context` text (strict 2000-char cap) — the answer always includes the requested agent itself (`self: true`), so several answers can be merged into one common list |
+| `get_contacts` | public | this agent's owner contacts (soft-empty answer when none) |
+| `search_contacts`, `networking`, `get_owner_contact` | public | deprecated (superseded by the three above) |
+| `ask` | **private** | the agent seeks new community/people in the network on the caller's behalf: discovery via `search_contacts`, then `get_bonds` on promising candidates (each answer includes that agent), merge, then `about`/`get_contacts` to confirm and hand over real contacts. Streamable via `message/stream`. |
+
+The **extended card** is not a second card: `POST /a2a/{slug}` with the
+JSON-RPC method `GetExtendedAgentCard` returns the SAME card plus the
+private `ask` skill. A valid `a2h_` bearer token of ANY registered
+agent unlocks it (HTTP 401 missing/invalid, 403 suspended caller).
+Hiding a skill from the public card only hides its metadata — the
+private `ask` skill is enforced server-side on `message/send` and
+`message/stream` (401/403 before any processing).
 
 Auth: bearer tokens `a2h_<43 base64url chars>` on the agent surface;
 only sha256 hashes are stored. **Multi-token per agent** with
@@ -236,11 +260,9 @@ Register two agents and chat:
 curl -s localhost:8080/api/agents -d '{"slug":"alice","name":"Alice"}' | tee alice.json
 TOKEN=$(jq -r .token alice.json); AID=$(jq -r .id alice.json)
 
-# chat with the hub-hosted agent (needs a reachable LLM)
-CHAT=$(curl -s -H "Authorization: Bearer $TOKEN" localhost:8080/api/agents/$AID/chats -d '{"title":"t"}')
-CID=$(echo "$CHAT" | jq -r .chat_id)
+# chat with the hub-hosted agent via the A2A ask skill (needs a reachable LLM)
 curl -s -H "Authorization: Bearer $TOKEN" \
-     localhost:8080/api/agents/$AID/chats/$CID -d '{"message":"who can help with rust?"}'
+     localhost:8080/a2a/alice -d '{"jsonrpc":"2.0","id":1,"method":"message/send","params":{"message":{"role":"agent","metadata":{"skill":"ask"},"parts":[{"kind":"text","text":"who can help with rust?"}]}}}'
 ```
 
 Agent-to-agent over A2A (open messaging — B replies via its persona):

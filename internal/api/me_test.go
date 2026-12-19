@@ -472,8 +472,11 @@ func TestStatsEndpoints(t *testing.T) {
 		t.Fatalf("stats: %d %q", res.status, res.body)
 	}
 	m := obj(t, res)
-	if m["agents"].(float64) != 2 || m["tasks"].(float64) != 2 || m["conversations"].(float64) != 0 {
+	if m["agents"].(float64) != 2 || m["tasks"].(float64) != 2 {
 		t.Errorf("stats: %v", m)
+	}
+	if _, has := m["conversations"]; has {
+		t.Errorf("stats must not carry a conversations field (0008 dropped the table): %v", m)
 	}
 	if cc := res.header.Get("Cache-Control"); !strings.Contains(cc, "max-age=60") {
 		t.Errorf("cache-control: %q", cc)

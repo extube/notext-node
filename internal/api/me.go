@@ -325,9 +325,9 @@ func (d *Deps) rejectBadRegistrationContacts(w http.ResponseWriter, contacts *[]
 		if c.Kind == "" {
 			c.Kind = "other"
 		}
-		if !db.OwnerContactKinds[c.Kind] {
+		if !db.OwnerContactKinds[c.Kind] || c.Kind == "phone" {
 			writeErr(w, http.StatusBadRequest, "bad_request",
-				"contacts["+strconv.Itoa(i)+"]: kind must be one of phone, email, social, other")
+				"contacts["+strconv.Itoa(i)+"]: kind must be one of email, social, other") // phone disabled (owner 2026-12-18)
 			return false
 		}
 		if c.Value == "" {
@@ -335,9 +335,14 @@ func (d *Deps) rejectBadRegistrationContacts(w http.ResponseWriter, contacts *[]
 				"contacts["+strconv.Itoa(i)+"]: value must not be empty")
 			return false
 		}
-		if len(c.Value) > 500 {
+		if len(c.Value) > ownerContactMaxLen {
 			writeErr(w, http.StatusBadRequest, "bad_request",
-				"contacts["+strconv.Itoa(i)+"]: value too long (max 500 characters)")
+				"contacts["+strconv.Itoa(i)+"]: value too long (max 48 characters)")
+			return false
+		}
+		if inferOwnerContactKind(c.Value) == "phone" {
+			writeErr(w, http.StatusBadRequest, "bad_request",
+				"contacts["+strconv.Itoa(i)+"]: phone contacts are not accepted — use email, a social link or another kind")
 			return false
 		}
 		(*contacts)[i] = c

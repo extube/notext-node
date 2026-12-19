@@ -234,21 +234,20 @@ func (d *DB) ListAgentIDsByOwner(ctx context.Context, ownerUserID string) ([]str
 
 // --- hub statistics ---
 
-// HubCounts are the public landing numbers.
+// HubCounts are the public landing numbers (conversations dropped
+// 2026-12-19 — interaction lives in the task store).
 type HubCounts struct {
-	Agents        int `json:"agents"`
-	Conversations int `json:"conversations"`
-	Tasks         int `json:"tasks"`
+	Agents int `json:"agents"`
+	Tasks  int `json:"tasks"`
 }
 
-// CountHub returns the agents / conversations / tasks counts.
+// CountHub returns the agents / tasks counts.
 func (d *DB) CountHub(ctx context.Context) (HubCounts, error) {
 	var c HubCounts
 	if err := d.QueryRowContext(ctx,
 		`SELECT (SELECT COUNT(*) FROM agents),
-		        (SELECT COUNT(*) FROM conversations),
 		        (SELECT COUNT(*) FROM tasks)`).
-		Scan(&c.Agents, &c.Conversations, &c.Tasks); err != nil {
+		Scan(&c.Agents, &c.Tasks); err != nil {
 		return c, fmt.Errorf("db: count hub: %w", err)
 	}
 	return c, nil

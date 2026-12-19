@@ -34,7 +34,7 @@ type Hub struct {
 	HubCard  http.Handler
 
 	// APIDeps is the Deps the API router was built from — tests tweak
-	// tunables (e.g. StreamHeartbeat) through it before serving.
+	// tunables through it before serving.
 	APIDeps *api.Deps
 }
 

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -53,7 +54,7 @@ func (d *Deps) dispatch(w http.ResponseWriter, r *http.Request, slug string) {
 	if slug == "" {
 		slug = bodyTenant(req.Params)
 	}
-	agent, rpcErr := d.resolveAgent(r.Context(), slug)
+	agent, rpcErr := d.resolveAgent(r.Context(), slug, r)
 	if rpcErr != nil {
 		jsonRPCError(w, req.ID, rpcErr.Code, rpcErr.Message, rpcErr.Data)
 		return
@@ -61,12 +62,30 @@ func (d *Deps) dispatch(w http.ResponseWriter, r *http.Request, slug string) {
 
 	switch req.Method {
 	case "message/send":
-		result, err := d.messageSend(r.Context(), agent, req)
+		result, err := d.messageSend(r.Context(), agent, req, r)
 		if err != nil {
-			jsonRPCError(w, req.ID, err.Code, err.Message, err.Data)
+			status := err.Status
+			if status == 0 {
+				status = http.StatusOK
+			}
+			jsonRPCErrorStatus(w, req.ID, err.Code, err.Message, err.Data, status)
 			return
 		}
 		jsonRPCResult(w, req.ID, result)
+	case "message/stream":
+		// A2A streaming transport (2026-12-19): currently the private
+		// ask skill. Errors before the stream opens are plain
+		// JSON-RPC errors (HTTP 200, or 401/403 for auth failures).
+		d.messageStream(w, r, agent, req)
+	case "GetExtendedAgentCard":
+		// Extended card (2026-12-19): a valid a2h_ bearer token of ANY
+		// registered agent unlocks the same card plus the private
+		// ask skill. Missing/invalid → HTTP 401, suspended → 403.
+		if _, rpcErr := d.rpcAuth(r); rpcErr != nil {
+			jsonRPCErrorStatus(w, req.ID, rpcErr.Code, rpcErr.Message, rpcErr.Data, rpcErr.Status)
+			return
+		}
+		jsonRPCResult(w, req.ID, d.extendedResult(agent))
 	case "tasks/get":
 		result, rpcErr := d.tasksGet(r.Context(), agent, req.Params)
 		if rpcErr != nil {
@@ -84,6 +103,16 @@ func (d *Deps) dispatch(w http.ResponseWriter, r *http.Request, slug string) {
 	default:
 		jsonRPCError(w, req.ID, codeMethodNotFound, fmt.Sprintf("method %q is not supported", req.Method), nil)
 	}
+}
+
+// extendedResult returns the card result of GetExtendedAgentCard: the
+// tenant's card with the private ask skill (the hub tenant gets its
+// own card).
+func (d *Deps) extendedResult(agent *db.Agent) *Card {
+	if agent.Slug == "" {
+		return d.hubExtendedCard()
+	}
+	return d.buildTenantCard(agent, true)
 }
 
 // bodyTenant reads params.tenant ("body tenant field accepted").
@@ -106,9 +135,47 @@ type sendParams struct {
 	Metadata map[string]any `json:"metadata,omitempty"`
 }
 
+// rpcAuth authenticates the a2h_-gated surface (GetExtendedAgentCard /
+// the private ask skill): a valid `Authorization: Bearer a2h_…` token
+// of ANY registered agent is sufficient. Missing/malformed/unknown →
+// 401; the caller agent suspended → 403. Success stamps the token's
+// last-use (the same last-use tracking as the /api middleware).
+func (d *Deps) rpcAuth(r *http.Request) (*db.Agent, *Error) {
+	token := rpcBearerToken(r)
+	if !validA2HTokenShape(token) {
+		return nil, &Error{Code: codeUnauthorized, Message: "unauthorized: a valid a2h_ bearer token is required", Status: http.StatusUnauthorized}
+	}
+	agent, err := d.DB.GetAgentByTokenHash(r.Context(), a2hHash(token))
+	if err == dbErrNotFound {
+		return nil, &Error{Code: codeUnauthorized, Message: "unauthorized: unknown token", Status: http.StatusUnauthorized}
+	}
+	if err != nil {
+		return nil, &Error{Code: codeInternalError, Message: "token lookup failed", Status: http.StatusInternalServerError}
+	}
+	if agent.Status != "active" {
+		return nil, &Error{Code: codeForbidden, Message: "forbidden: agent is suspended", Status: http.StatusForbidden}
+	}
+	if err := d.DB.TouchAgentToken(r.Context(), a2hHash(token)); err != nil {
+		slog.Warn("a2a: token last-use stamp failed", slog.Any("err", err))
+	}
+	return agent, nil
+}
+
+// rpcBearerToken extracts the Bearer token of an A2A request.
+func rpcBearerToken(r *http.Request) string {
+	h := r.Header.Get("Authorization")
+	const prefix = "Bearer "
+	if len(h) <= len(prefix) || !strings.EqualFold(h[:len(prefix)], prefix) {
+		return ""
+	}
+	return strings.TrimSpace(h[len(prefix):])
+}
+
 // messageSend implements message/send: task row, inbound message,
-// dispatch to backend proxy / hub LLM / hub skill.
-func (d *Deps) messageSend(ctx context.Context, agent *db.Agent, req Request) (*Task, *Error) {
+// dispatch to backend proxy / hub LLM / hub skill. r carries the
+// Authorization header — the private ask skill is a2h_-gated here
+// (HTTP 401/403 before any processing).
+func (d *Deps) messageSend(ctx context.Context, agent *db.Agent, req Request, r *http.Request) (*Task, *Error) {
 	var params sendParams
 	if err := json.Unmarshal(req.Params, &params); err != nil {
 		return nil, &Error{Code: codeInvalidParams, Message: "invalid params: expected {\"message\": {...}}"}
@@ -119,10 +186,21 @@ func (d *Deps) messageSend(ctx context.Context, agent *db.Agent, req Request) (*
 		return nil, &Error{Code: codeInvalidParams, Message: "message must carry text or data parts"}
 	}
 
+	skill := skillRequested(msg)
+
+	// PRIVATE skill gate: ask requires a valid a2h_ token of any
+	// registered agent (server-side enforcement — hiding the skill
+	// from the public card only hides its metadata).
+	if skill == skills.SkillAsk {
+		if _, rpcErr := d.rpcAuth(r); rpcErr != nil {
+			return nil, rpcErr // carries Status → served with HTTP 401/403
+		}
+	}
+
 	task := &db.Task{
 		AgentID:   agent.ID,
 		ContextID: msg.ContextID,
-		SkillID:   skillRequested(msg),
+		SkillID:   skill,
 		State:     stateSubmitted,
 	}
 	// Conversation provenance: a message relayed by the contact_agent
@@ -213,11 +291,18 @@ func msgPartsForStorage(parts []Part) []Part {
 // runSkill executes a hub skill for a skill message and completes the
 // task with the result as an artifact. The outreach skills are engine
 // tools, not client-invokable A2A skills: contact_agent would create
-// unattributed relays and is rejected here.
+// unattributed relays and is rejected here. about is executed by the
+// hub persona engine (an LLM self-introduction); ask is the private
+// discovery loop (a2h_-gated in messageSend).
 func (d *Deps) runSkill(ctx context.Context, agent *db.Agent, task *db.Task, msg Message) (*Task, *Error) {
-	if task.SkillID == skills.SkillContactAgent {
+	switch task.SkillID {
+	case skills.SkillContactAgent:
 		return nil, &Error{Code: codeInvalidParams,
 			Message: "contact_agent is an engine tool: it cannot be invoked as an A2A skill"}
+	case skills.SkillAsk:
+		return d.runAsk(ctx, agent, task, msg)
+	case skills.SkillAbout:
+		return d.runAbout(ctx, agent, task, msg)
 	}
 	args, err := skillArgs(msg)
 	if err != nil {
@@ -226,6 +311,10 @@ func (d *Deps) runSkill(ctx context.Context, agent *db.Agent, task *db.Task, msg
 	cc := skills.NewCallContext(agent.ID, agent.Slug, task.ContextID, true)
 	result, execErr := d.Skills.Execute(ctx, cc, task.SkillID, args)
 	if execErr != nil {
+		var ctxErr *skills.BondsContextError
+		if errors.As(execErr, &ctxErr) {
+			return nil, &Error{Code: codeInvalidParams, Message: ctxErr.Msg}
+		}
 		return nil, &Error{Code: codeInternalError, Message: "skill execution failed: " + execErr.Error()}
 	}
 	if err := d.DB.AddTaskArtifact(ctx, &db.TaskArtifact{
@@ -241,6 +330,219 @@ func (d *Deps) runSkill(ctx context.Context, agent *db.Agent, task *db.Task, msg
 		slog.String("task_id", task.ID), slog.String("skill", task.SkillID),
 		slog.String("agent", agent.Slug))
 	return d.buildTaskResult(ctx, agent, task, stateCompleted)
+}
+
+// aboutQuestion extracts the question of an about message: the joined
+// text parts, else the `question` field of the data-part args.
+func aboutQuestion(msg Message) string {
+	if text := strings.TrimSpace(msg.Text()); text != "" {
+		return text
+	}
+	args, err := skillArgs(msg)
+	if err != nil || args == "" || args == "{}" {
+		return ""
+	}
+	var probe struct {
+		Question string `json:"question"`
+	}
+	_ = json.Unmarshal([]byte(args), &probe)
+	return strings.TrimSpace(probe.Question)
+}
+
+// runAbout answers the public about skill: a brief self-introduction
+// of the agent based on its persona documents (IDENTITY/SOUL/SKILL +
+// profiles), with the caller's question answered from them. One LLM
+// call, no tools; the receiving agent pays the generation (quota
+// gated); the answer is persisted as the task's agent message AND the
+// about artifact.
+func (d *Deps) runAbout(ctx context.Context, agent *db.Agent, task *db.Task, msg Message) (*Task, *Error) {
+	question := aboutQuestion(msg)
+	prompt := "Answer with a BRIEF self-introduction (who you are — your bio — and what you can do for the asker, at most ~150 words)."
+	if question != "" {
+		prompt += " Then answer this question from your persona documents, in the same brief style:\n\n" + question
+	}
+	reply, rpcErr := d.llmOneShot(ctx, agent, task, prompt)
+	if rpcErr != nil {
+		return nil, rpcErr
+	}
+	if err := d.DB.AppendTaskMessage(ctx, &db.TaskMessage{
+		TaskID: task.ID, Role: "agent",
+		Parts: db.JSONMarshal([]Part{{Kind: "text", Text: reply}}),
+	}); err != nil {
+		return nil, &Error{Code: codeInternalError, Message: "reply persistence failed"}
+	}
+	if err := d.DB.AddTaskArtifact(ctx, &db.TaskArtifact{
+		TaskID: task.ID, Name: skills.SkillAbout, Parts: db.JSONMarshal([]Part{{Kind: "text", Text: reply}}),
+	}); err != nil {
+		return nil, &Error{Code: codeInternalError, Message: "artifact persistence failed"}
+	}
+	if err := d.DB.UpdateTaskState(ctx, task.ID, stateCompleted, ""); err != nil {
+		return nil, &Error{Code: codeInternalError, Message: "task completion failed"}
+	}
+	return d.buildTaskResult(ctx, agent, task, stateCompleted)
+}
+
+// llmOneShot runs one guarded, tool-less LLM call with the agent's
+// assembled persona as the system prompt and the given instruction as
+// the user turn. Quota-gated (the receiving agent pays).
+func (d *Deps) llmOneShot(ctx context.Context, agent *db.Agent, task *db.Task, instruction string) (string, *Error) {
+	system, err := d.Persona.Assemble(ctx, agent, "")
+	if err != nil {
+		return "", &Error{Code: codeInternalError, Message: "prompt assembly failed"}
+	}
+	quota := chat.Quota{DB: d.DB, DailyNano: d.Cfg.QuotaDailyNano,
+		GuestDailyNano: d.Cfg.GuestQuotaDailyNano,
+		PriceInputNano: d.Cfg.PriceInputNano, PriceOutputNano: d.Cfg.PriceOutputNano}
+	blocked, usageSink := quota.Gate(ctx, agent.ID, agent.Hidden)
+	if blocked {
+		return "", &Error{Code: codeInternalError, Message: "daily token quota exceeded — renews at midnight UTC"}
+	}
+	reply, _, err := d.Engine.RunGuarded(ctx, chat.Options{
+		System:     system,
+		History:    []llm.Message{{Role: "user", Content: instruction}},
+		Tools:      nil,
+		Exec:       func(context.Context, string, string) (string, error) { return "", fmt.Errorf("no tools") },
+		Guardrails: true,
+		Lang:       agent.PrimaryLanguage,
+		Usage:      usageSink,
+	})
+	if err != nil {
+		slog.Error("a2a: one-shot llm failed", slog.Any("err", err))
+		return "", &Error{Code: codeInternalError, Message: "LLM reply failed: " + err.Error()}
+	}
+	if strings.TrimSpace(reply) == "" {
+		return "", &Error{Code: codeInternalError, Message: "model returned an empty reply"}
+	}
+	_ = task
+	return reply, nil
+}
+
+// askSystemInstructions are appended to the agent's persona prompt for
+// the ask skill: the discovery → bonds → merge → confirm flow.
+const askSystemInstructions = `## Ask mission (mandatory)
+
+You are running the ASK skill: your user (an authenticated caller) asks
+you to seek new community or people in the network for them. Work in
+this order:
+
+1. DISCOVERY: run search_contacts (local directory) with 1-3 keyword
+   queries built from the request.
+2. BONDS: for the most promising candidates (usually 2-4, not all),
+   call get_bonds on EACH agent with the caller's context as the
+   context argument. Remember: an agent's answer ALWAYS lists that
+   agent itself (self: true) among the results.
+3. MERGE: combine the bond lists into ONE common list — count how many
+   sources listed each agent and sum their scores; agents confirmed by
+   several sources rank first.
+4. CONFIRM: for the best matches, call about to verify who they are
+   (brief bios), then — only for genuinely useful matches —
+   get_contacts and hand the owner contact(s) to your user.
+
+Report the final merged list with per-agent reasons. Never invent
+agents, scores or contacts; only real tool results.`
+
+// runAsk executes the PRIVATE ask skill: the agent seeks new community
+// or people in the network on the authenticated caller's behalf — a
+// full engine loop whose tools reach OTHER agents via their public
+// skills (search_contacts locally; about / get_bonds / get_contacts
+// over A2A). Auth was already enforced in messageSend (401/403).
+func (d *Deps) runAsk(ctx context.Context, agent *db.Agent, task *db.Task, msg Message) (*Task, *Error) {
+	question := strings.TrimSpace(msg.Text())
+	if question == "" {
+		if args, err := skillArgs(msg); err == nil && args != "" && args != "{}" {
+			var probe struct {
+				Question string `json:"question"`
+			}
+			if json.Unmarshal([]byte(args), &probe) == nil {
+				question = strings.TrimSpace(probe.Question)
+			}
+		}
+	}
+	if question == "" {
+		question = "Seek new community or people relevant to this agent's profile."
+	}
+	if rpcErr := d.runAskLoop(ctx, agent, task, question, nil); rpcErr != nil {
+		return nil, rpcErr
+	}
+	return d.buildTaskResult(ctx, agent, task, stateCompleted)
+}
+
+// runAskLoop runs the ask engine loop (shared by the sync message/send
+// and the message/stream transport). The reply is persisted inside;
+// h, when non-nil, receives the streaming events.
+func (d *Deps) runAskLoop(ctx context.Context, agent *db.Agent, task *db.Task, question string, h *chat.StreamHandler) *Error {
+	system, err := d.Persona.Assemble(ctx, agent, "")
+	if err != nil {
+		return &Error{Code: codeInternalError, Message: "prompt assembly failed"}
+	}
+	system += "\n\n" + askSystemInstructions
+
+	stored, err := d.DB.ListContextTaskMessages(ctx, agent.ID, task.ContextID)
+	if err != nil {
+		return &Error{Code: codeInternalError, Message: "history load failed"}
+	}
+	history := historyFromTaskMessages(stored)
+	// The inbound message is already persisted as the task's user
+	// message; append the extracted question ONLY when the stored user
+	// text is empty (a data-part invocation carries the question in
+	// args, which historyFromTaskMessages does not surface).
+	if len(history) == 0 || history[len(history)-1].Role != "user" ||
+		strings.TrimSpace(history[len(history)-1].Content) == "" {
+		history = append(history, llm.Message{Role: "user", Content: question})
+	}
+
+	// The ask loop may reach other agents (about/get_bonds/get_contacts
+	// relays create tasks) — outreach budget applies via the call
+	// context.
+	cc := skills.NewCallContext(agent.ID, agent.Slug, task.ContextID, true)
+
+	quota := chat.Quota{DB: d.DB, DailyNano: d.Cfg.QuotaDailyNano,
+		GuestDailyNano: d.Cfg.GuestQuotaDailyNano,
+		PriceInputNano: d.Cfg.PriceInputNano, PriceOutputNano: d.Cfg.PriceOutputNano}
+	blocked, usageSink := quota.Gate(ctx, agent.ID, agent.Hidden)
+	if blocked {
+		return &Error{Code: codeInternalError, Message: "daily token quota exceeded — renews at midnight UTC"}
+	}
+
+	opts := chat.Options{
+		System:  system,
+		History: history,
+		Tools:   skills.AskToolDefinitions(),
+		Exec: func(ctx context.Context, name, args string) (string, error) {
+			return d.Skills.ExecuteAskTool(ctx, cc, name, args)
+		},
+		Guardrails: true,
+		Lang:       agent.PrimaryLanguage,
+		Usage:      usageSink,
+		// The ask flow (discovery → bonds×N → about×N → contacts) needs
+		// more tool rounds than a regular chat (cap 3).
+		MaxToolRounds: 8,
+	}
+
+	var reply string
+	var err2 error
+	if h != nil {
+		reply, _, err2 = d.Engine.RunGuardedStream(ctx, opts, *h)
+	} else {
+		reply, _, err2 = d.Engine.RunGuarded(ctx, opts)
+	}
+	if err2 != nil {
+		slog.Error("a2a: ask loop failed", slog.Any("err", err2))
+		return &Error{Code: codeInternalError, Message: "LLM reply failed: " + err2.Error()}
+	}
+	if strings.TrimSpace(reply) == "" {
+		return &Error{Code: codeInternalError, Message: "model returned an empty reply"}
+	}
+	if err := d.DB.AppendTaskMessage(ctx, &db.TaskMessage{
+		TaskID: task.ID, Role: "agent",
+		Parts: db.JSONMarshal([]Part{{Kind: "text", Text: reply}}),
+	}); err != nil {
+		return &Error{Code: codeInternalError, Message: "reply persistence failed"}
+	}
+	if err := d.DB.UpdateTaskState(ctx, task.ID, stateCompleted, ""); err != nil {
+		return &Error{Code: codeInternalError, Message: "task completion failed"}
+	}
+	return nil
 }
 
 // skillArgs extracts the JSON arguments object of a skill message.
@@ -310,7 +612,7 @@ func (d *Deps) hostedReply(ctx context.Context, agent *db.Agent, task *db.Task) 
 	reply, guarded, err := d.Engine.RunGuarded(ctx, chat.Options{
 		System:  system,
 		History: history,
-		Tools:   skills.Definitions(),
+		Tools:   hostTools(agent),
 		Exec: func(ctx context.Context, name, args string) (string, error) {
 			return d.Skills.Execute(ctx, cc, name, args)
 		},
@@ -345,6 +647,19 @@ func (d *Deps) hostedReply(ctx context.Context, agent *db.Agent, task *db.Task) 
 	slog.Info("a2a: hosted reply",
 		slog.String("task_id", task.ID), slog.String("agent", agent.Slug))
 	return d.buildTaskResult(ctx, agent, task, stateCompleted)
+}
+
+// hostTools composes the tool set of an inbound hosted reply: the full
+// hub skill set; a guest sandbox (hidden) agent is restricted to
+// search_contacts + contact_agent — networking and get_owner_contact
+// are physically absent from every turn (owner directive 2026-12-15;
+// carried over from the removed /api chat surface).
+func hostTools(agent *db.Agent) []llm.Tool {
+	tools := skills.Definitions()
+	if agent.Hidden {
+		tools = chat.GuestTools(tools)
+	}
+	return tools
 }
 
 // historyFromTaskMessages converts task history to LLM messages:
@@ -479,6 +794,7 @@ func (d *Deps) buildTaskResult(ctx context.Context, agent *db.Agent, task *db.Ta
 	result := &Task{
 		ID:        t.ID,
 		ContextID: t.ContextID,
+		SkillID:   t.SkillID,
 		Status: TaskStatus{
 			State:     state,
 			Timestamp: t.UpdatedAt.Format(time.RFC3339),
@@ -537,6 +853,7 @@ func (d *Deps) tasksGet(ctx context.Context, agent *db.Agent, params json.RawMes
 	result := &Task{
 		ID:        task.ID,
 		ContextID: task.ContextID,
+		SkillID:   task.SkillID,
 		Status: TaskStatus{
 			State:     task.State,
 			Timestamp: task.UpdatedAt.Format(time.RFC3339),
@@ -622,6 +939,7 @@ func (d *Deps) tasksList(ctx context.Context, agent *db.Agent, params json.RawMe
 		item := Task{
 			ID:        t.ID,
 			ContextID: t.ContextID,
+			SkillID:   t.SkillID,
 			Status: TaskStatus{
 				State:     t.State,
 				Timestamp: t.UpdatedAt.Format(time.RFC3339),

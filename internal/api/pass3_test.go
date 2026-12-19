@@ -46,6 +46,9 @@ func TestRegistrationContacts(t *testing.T) {
 
 	// Owned registration WITH several contacts: visible via the follow-up
 	// CRUD right after, with no difference from hand-created rows.
+	// (The owner directive 2026-12-18: PHONE contacts are DISABLED — a
+	// phone-shaped value or an explicit phone kind is a 400; the test
+	// pins the surviving kinds only.)
 	hub.Cfg.DevLogin = true
 	sess, _, _ := devSessionWithAgent(t, hub, "devuser", "seed") // consumes the one-agent slot
 	_ = sess
@@ -55,8 +58,8 @@ func TestRegistrationContacts(t *testing.T) {
 		"slug": "cowned", "name": "Cowned",
 		"contacts": []map[string]any{
 			{"kind": "email", "value": "owner@cowned.example"},
-			{"value": "+1 555 0100"},        // kind omitted → defaults to "other"
-			{"kind": "PHONE", "value": "x"}, // case-insensitive kind
+			{"value": "owner2 backup"},      // kind omitted → defaults to "other"
+			{"kind": "SOCIAL", "value": "x"}, // case-insensitive kind
 		},
 	})
 	if r.status != http.StatusCreated {
@@ -105,14 +108,26 @@ func TestRegistrationContacts(t *testing.T) {
 		t.Error("rejected registration must leave no agent behind")
 	}
 
-	// Value over 500 chars → rejected with the index.
-	long := strings.Repeat("x", 501)
+	// Value over 48 chars (the owner cap, 2026-12-18) → rejected with the index.
+	long := strings.Repeat("x", 49)
 	r = do(t, hub.API, http.MethodPost, "/api/agents", "", map[string]any{
 		"slug":     "clong",
 		"contacts": []map[string]any{{"kind": "email", "value": long}},
 	})
 	if r.status != http.StatusBadRequest || !strings.Contains(string(r.body), "contacts[0]") {
 		t.Fatalf("long value: %d %q", r.status, r.body)
+	}
+
+	// A phone-shaped value → rejected with the index (phones disabled).
+	r = do(t, hub.API, http.MethodPost, "/api/agents", "", map[string]any{
+		"slug": "cphone", "name": "Cphone",
+		"contacts": []map[string]any{
+			{"kind": "email", "value": "ok@example.com"},
+			{"value": "+1 555 0100"},
+		},
+	})
+	if r.status != http.StatusBadRequest || !strings.Contains(string(r.body), "phone contacts are not accepted") {
+		t.Fatalf("phone value: %d %q", r.status, r.body)
 	}
 
 	// Empty value → rejected.

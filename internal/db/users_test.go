@@ -111,23 +111,19 @@ func TestDeleteAgentCascadeAndSlugCooldown(t *testing.T) {
 	if err := d.CreateTask(ctx, &Task{AgentID: a.ID, ContextID: "c", State: "submitted"}); err != nil {
 		t.Fatal(err)
 	}
-	c := &Conversation{AgentID: a.ID, Title: "chat"}
-	if err := d.CreateConversation(ctx, c); err != nil {
-		t.Fatal(err)
-	}
 
 	if err := d.DeleteAgent(ctx, a.ID); err != nil {
 		t.Fatalf("delete: %v", err)
 	}
-	// Cascade: agent, tasks, conversations gone.
+	// Cascade: agent and tasks gone (conversations tables are dropped
+	// since 0008 — interaction lives in the task store).
 	if _, err := d.GetAgentByID(ctx, a.ID); err != ErrNotFound {
 		t.Errorf("agent still there: %v", err)
 	}
-	var tasks, convs int
+	var tasks int
 	d.QueryRow(`SELECT COUNT(*) FROM tasks`).Scan(&tasks)
-	d.QueryRow(`SELECT COUNT(*) FROM conversations`).Scan(&convs)
-	if tasks != 0 || convs != 0 {
-		t.Errorf("cascade failed: tasks=%d convs=%d", tasks, convs)
+	if tasks != 0 {
+		t.Errorf("cascade failed: tasks=%d", tasks)
 	}
 	// Double delete → ErrNotFound.
 	if err := d.DeleteAgent(ctx, a.ID); err != ErrNotFound {

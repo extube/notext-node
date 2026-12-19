@@ -6,8 +6,10 @@
 package api_test
 
 import (
+	"bytes"
 	"encoding/json"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 
@@ -74,8 +76,6 @@ func TestDeleteMeGuardAndCascade(t *testing.T) {
 		"SELECT COUNT(*) FROM agent_files",
 		"SELECT COUNT(*) FROM profiles",
 		"SELECT COUNT(*) FROM owner_contacts",
-		"SELECT COUNT(*) FROM conversations",
-		"SELECT COUNT(*) FROM conversation_messages",
 		"SELECT COUNT(*) FROM tasks",
 		"SELECT COUNT(*) FROM task_messages",
 		"SELECT COUNT(*) FROM agent_tokens",
@@ -131,20 +131,21 @@ func TestExportMe(t *testing.T) {
 		map[string]any{"content": "# soul of export-a"}); res.status > 299 {
 		t.Fatalf("put file: %d %q", res.status, res.body)
 	}
-	// A chat with a message.
-	chatRes := do(t, hub.API, http.MethodPost, "/api/agents/"+aID+"/chats", aToken, nil)
-	if chatRes.status > 299 {
-		t.Fatalf("create chat: %d %q", chatRes.status, chatRes.body)
-	}
-	chat := obj(t, chatRes)
-	chatID, _ := chat["chat_id"].(string)
-	if chatID == "" {
-		t.Fatalf("chat payload: %v", chat)
-	}
-	msgBody := map[string]any{"message": "hello"}
-	if res := do(t, hub.API, http.MethodPost, "/api/agents/"+aID+"/chats/"+chatID, aToken,
-		msgBody); res.status > 299 {
-		t.Fatalf("post message: %d %q", res.status, res.body)
+	// An A2A exchange (the /api chat surface was removed): a plain
+	// message/send to the agent → a hosted reply persisted in the
+	// task store, which the export carries.
+	a2aBody, _ := json.Marshal(map[string]any{
+		"jsonrpc": "2.0", "id": 1, "method": "message/send",
+		"params": map[string]any{"message": map[string]any{
+			"role":  "agent",
+			"parts": []map[string]any{{"kind": "text", "text": "hello"}},
+		}},
+	})
+	a2aReq := httptest.NewRequest(http.MethodPost, "/a2a/export-a", bytes.NewReader(a2aBody))
+	a2aW := httptest.NewRecorder()
+	hub.A2A.ServeHTTP(a2aW, a2aReq)
+	if a2aW.Code > 299 {
+		t.Fatalf("a2a send: %d %q", a2aW.Code, a2aW.Body.String())
 	}
 
 	// The export.
@@ -183,9 +184,11 @@ func TestExportMe(t *testing.T) {
 	if soul == nil || soul["content"] != "# soul of export-a" {
 		t.Fatalf("export files: %v", files)
 	}
-	chats := ea["conversations"].([]any)
-	if len(chats) != 1 {
-		t.Fatalf("export conversations: %v", chats)
+	// The task exchange is exported (conversations are gone since
+	// 0008; the task store is the interaction archive).
+	tasks := ea["tasks"].([]any)
+	if len(tasks) != 1 {
+		t.Fatalf("export tasks: %v", tasks)
 	}
 	// Tokens: ids + created_at ONLY — no hash material.
 	tokens := ea["tokens"].([]any)

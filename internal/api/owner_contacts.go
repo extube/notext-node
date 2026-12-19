@@ -8,6 +8,7 @@ package api
 import (
 	"log/slog"
 	"net/http"
+	"regexp"
 	"strings"
 
 	"a2ahub/internal/db"
@@ -19,6 +20,64 @@ type ownerContactBody struct {
 	Value string `json:"value"`
 }
 
+// ownerContactMaxLen is the value cap for an OWNER contact (the owner
+// directive 2026-12-18: tightened from 500 to 48).
+const ownerContactMaxLen = 48
+
+// socialHostSuffixes mirrors the web client's pinned §25.2 list — a
+// URL-shaped value whose host ends with one of these infers `social`.
+var socialHostSuffixes = []string{
+	"t.me", "telegram.me", "x.com", "twitter.com", "instagram.com",
+	"facebook.com", "tiktok.com", "youtube.com", "reddit.com", "linkedin.com",
+	"vk.com", "github.com", "discord.com", "discord.gg", "wa.me",
+	"whatsapp.com", "threads.net",
+}
+
+var (
+	ownerMailtoRe   = regexp.MustCompile(`^mailto:`)
+	ownerEmailRe    = regexp.MustCompile(`^[^\s@]+@[^\s@]+\.[^\s@]+$`)
+	ownerPhoneRe    = regexp.MustCompile(`^\(?[+\d][\d\s().-]*$`)
+	ownerURLRe      = regexp.MustCompile(`^(https?://|www\.)`)
+	ownerBareHostRe = regexp.MustCompile(`^[a-z0-9-]+(\.[a-z0-9-]+)+([/?#]|$)`)
+)
+
+// inferOwnerContactKind mirrors the web client's pinned §25.2 inference
+// (FIRST MATCH WINS): mailto:/email shape → email; the phone shape with
+// at least one digit → phone; a URL whose host ends with a pinned social
+// suffix → social; everything else → other. The SERVER decision keeps the
+// two surfaces in lockstep (the owner directive 2026-12-18: PHONE contacts
+// are disabled — rejected with 400 on every write path).
+func inferOwnerContactKind(value string) string {
+	if ownerMailtoRe.MatchString(value) || ownerEmailRe.MatchString(value) {
+		return "email"
+	}
+	if ownerPhoneRe.MatchString(value) && strings.ContainsAny(value, "0123456789") {
+		return "phone"
+	}
+	if ownerURLRe.MatchString(value) || ownerBareHostRe.MatchString(value) {
+		host := ownerURLRe.ReplaceAllString(value, "")
+		host = strings.SplitN(strings.SplitN(host, "/", 2)[0], "?", 2)[0]
+		host = strings.ToLower(strings.TrimSuffix(strings.TrimSuffix(strings.SplitN(host, "#", 2)[0], "/"), ""))
+		for _, suffix := range socialHostSuffixes {
+			if strings.HasSuffix(host, suffix) {
+				return "social"
+			}
+		}
+	}
+	return "other"
+}
+
+// rejectPhoneOwnerContact writes the 400 when the value infers as a phone
+// number (the owner directive 2026-12-18: phone contacts are disabled).
+func rejectPhoneOwnerContact(w http.ResponseWriter, kind string) bool {
+	if kind != "phone" {
+		return false
+	}
+	writeErr(w, http.StatusBadRequest, "bad_request",
+		"phone contacts are not accepted — use email, a social link or another kind")
+	return true
+}
+
 // validateOwnerContactBody writes the error response and returns the
 // normalized body (ok=false on failure).
 func validateOwnerContactBody(w http.ResponseWriter, body *ownerContactBody) (*ownerContactBody, bool) {
@@ -27,17 +86,21 @@ func validateOwnerContactBody(w http.ResponseWriter, body *ownerContactBody) (*o
 	if body.Kind == "" {
 		body.Kind = "other"
 	}
-	if !db.OwnerContactKinds[body.Kind] {
+	if !db.OwnerContactKinds[body.Kind] || body.Kind == "phone" {
 		writeErr(w, http.StatusBadRequest, "bad_request",
-			"kind must be one of: phone, email, social, other")
+			"kind must be one of: email, social, other") // phone kind disabled (owner 2026-12-18)
 		return nil, false
 	}
 	if body.Value == "" {
 		writeErr(w, http.StatusBadRequest, "bad_request", "value must not be empty")
 		return nil, false
 	}
-	if len(body.Value) > 500 {
-		writeErr(w, http.StatusBadRequest, "bad_request", "value too long (max 500 characters)")
+	if len(body.Value) > ownerContactMaxLen {
+		writeErr(w, http.StatusBadRequest, "bad_request",
+			"value too long (max 48 characters)")
+		return nil, false
+	}
+	if rejectPhoneOwnerContact(w, inferOwnerContactKind(body.Value)) {
 		return nil, false
 	}
 	return body, true

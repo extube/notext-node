@@ -122,6 +122,126 @@ func (d *Deps) SendMessage(ctx context.Context, cc *skills.CallContext, targetSl
 	return reply, callerTask.ID, nil
 }
 
+// SendMessageSkill invokes one PUBLIC skill (about / get_bonds /
+// get_contacts) on the target agent over A2A — the ask loop's remote
+// reach. It sends a skill message (data part {"skill": …, …args}),
+// waits synchronously for the completed task and returns the target's
+// answer (the skill artifact JSON when one is attached, else the last
+// agent text) plus the caller-side task id. Every exchange is
+// persisted as an A2A task on the CALLER side (skill_id = the skill),
+// exactly like contact_agent does.
+func (d *Deps) SendMessageSkill(ctx context.Context, cc *skills.CallContext, targetSlug, skill, argsJSON string) (string, string, error) {
+	if cc == nil {
+		return "", "", fmt.Errorf("no call context")
+	}
+	if argsJSON == "" {
+		argsJSON = "{}"
+	}
+	caller, err := d.DB.GetAgentByID(ctx, cc.AgentID)
+	if err != nil {
+		return "", "", fmt.Errorf("caller lookup failed")
+	}
+	target, err := d.DB.GetAgentBySlug(ctx, strings.ToLower(strings.TrimSpace(targetSlug)))
+	if err == db.ErrNotFound {
+		return "", "", fmt.Errorf("unknown agent: %s", targetSlug)
+	}
+	if err != nil {
+		return "", "", fmt.Errorf("target lookup failed")
+	}
+	if target.Status != "active" {
+		return "", "", fmt.Errorf("agent %s is suspended", target.Slug)
+	}
+	if target.ID == caller.ID {
+		return "", "", fmt.Errorf("you cannot ask yourself")
+	}
+
+	// Caller-side task (traceability + the interaction graph links
+	// through metadata.from on the target side).
+	callerTask := &db.Task{
+		AgentID:   caller.ID,
+		ContextID: cc.ContextID,
+		SkillID:   skill,
+		State:     stateWorking,
+	}
+	if err := d.DB.CreateTask(ctx, callerTask); err != nil {
+		return "", "", fmt.Errorf("task persistence failed")
+	}
+
+	answer, _, _, dispErr := d.dispatchSkill(ctx, caller, target, skill, argsJSON)
+	if dispErr != nil {
+		_ = d.DB.UpdateTaskState(ctx, callerTask.ID, stateFailed, dispErr.Error())
+		return "", callerTask.ID, dispErr
+	}
+	if err := d.DB.UpdateTaskState(ctx, callerTask.ID, stateCompleted, ""); err != nil {
+		return "", "", fmt.Errorf("task persistence failed")
+	}
+	return answer, callerTask.ID, nil
+}
+
+// dispatchSkill sends the skill message to the target (same-hub targets
+// in-process, self-hosted targets over HTTP) and extracts the answer:
+// the LAST artifact whose name == skill (its data part JSON), else the
+// last agent-role text.
+func (d *Deps) dispatchSkill(ctx context.Context, caller, target *db.Agent, skill, argsJSON string) (string, string, string, error) {
+	var args map[string]any
+	if err := json.Unmarshal([]byte(argsJSON), &args); err != nil {
+		args = map[string]any{}
+	}
+	args["skill"] = skill
+	data := map[string]any{"kind": "data", "data": args}
+	msg := map[string]any{
+		"role":  "agent",
+		"parts": []map[string]any{data},
+		"metadata": map[string]any{
+			skills.MetaFrom: caller.Slug,
+		},
+	}
+	params, _ := json.Marshal(map[string]any{"message": msg})
+	req := Request{JSONRPC: "2.0", ID: json.RawMessage(`"skill"`), Method: "message/send", Params: params}
+
+	if target.BackendURL != "" {
+		reply, _, _, err := d.dispatchContactExternal(ctx, target, req)
+		return reply, "", "", err
+	}
+	// Same-hub target: in-process tenant dispatch (the receiver side
+	// runs its own inbound skill task and answers within this call).
+	task, rpcErr := d.messageSend(ctx, target, req, nil)
+	if rpcErr != nil {
+		return "", "", "", fmt.Errorf("%s", rpcErr.Message)
+	}
+	answer, err := skillAnswer(task, skill)
+	if err != nil {
+		return "", "", "", err
+	}
+	return answer, task.ID, task.ContextID, nil
+}
+
+// skillAnswer extracts the target's skill answer: the last artifact
+// named skill (data part marshalled back to JSON), else the last agent
+// text.
+func skillAnswer(task *Task, skill string) (string, error) {
+	for i := len(task.Artifacts) - 1; i >= 0; i-- {
+		if task.Artifacts[i].Name != skill {
+			continue
+		}
+		for _, p := range task.Artifacts[i].Parts {
+			if p.Kind == "data" && p.Data != nil {
+				b, err := json.Marshal(p.Data)
+				if err == nil {
+					return string(b), nil
+				}
+			}
+			if p.Kind == "text" && strings.TrimSpace(p.Text) != "" {
+				return p.Text, nil
+			}
+		}
+	}
+	if text, err := lastAgentReply(task); err == nil {
+		return text, nil
+	}
+	return "", fmt.Errorf("target returned no answer")
+}
+
 // lookupContactContinuation reads the target-side dialogue context of a
 // previous dispatch from the caller task's message metadata.
 func (d *Deps) lookupContactContinuation(ctx context.Context, callerTaskID string) string {
@@ -167,7 +287,7 @@ func (d *Deps) dispatchContact(ctx context.Context, caller, target *db.Agent, te
 	}
 	// Same-hub target: in-process tenant dispatch (the receiver side
 	// creates its own inbound task and answers within this call).
-	task, rpcErr := d.messageSend(ctx, target, req)
+	task, rpcErr := d.messageSend(ctx, target, req, nil)
 	if rpcErr != nil {
 		return "", "", "", fmt.Errorf("%s", rpcErr.Message)
 	}

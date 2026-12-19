@@ -83,12 +83,32 @@ func TestHubCardShape(t *testing.T) {
 	if !strings.HasPrefix(iface["url"].(string), "http://hub.test/a2a") {
 		t.Errorf("url uses PUBLIC_BASE_URL: %v", iface["url"])
 	}
-	if card["capabilities"].(map[string]any)["streaming"] != false {
-		t.Errorf("streaming must be false")
+	if card["capabilities"].(map[string]any)["streaming"] != true {
+		t.Errorf("streaming must be true (message/stream ask)")
+	}
+	if card["capabilities"].(map[string]any)["extendedAgentCard"] != true {
+		t.Errorf("extendedAgentCard must be true")
+	}
+	if _, ok := card["securitySchemes"].(map[string]any)["a2h"]; !ok {
+		t.Errorf("card must declare the a2h security scheme: %v", card["securitySchemes"])
 	}
 	skillsList := card["skills"].([]any)
-	if len(skillsList) != 4 {
-		t.Errorf("hub card must advertise the 4 hub skills, got %d", len(skillsList))
+	// Public card: 7 hub skills (about/get_bonds/get_contacts +
+	// search_contacts/networking/contact_agent/get_owner_contact) — the
+	// private ask skill is NOT listed.
+	if len(skillsList) != 7 {
+		t.Errorf("hub card must advertise the 7 public skills, got %d", len(skillsList))
+	}
+	for _, s := range skillsList {
+		skill := s.(map[string]any)
+		if skill["id"] == "ask" {
+			t.Errorf("ask must not appear in the public card")
+		}
+		if skill["id"] == "networking" || skill["id"] == "search_contacts" || skill["id"] == "get_owner_contact" {
+			if skill["deprecated"] != true {
+				t.Errorf("superseded skill %v must be marked deprecated", skill["id"])
+			}
+		}
 	}
 }
 
@@ -115,8 +135,8 @@ func TestTenantCardShape(t *testing.T) {
 		t.Errorf("interface: %+v", iface)
 	}
 	skillsList := card["skills"].([]any)
-	if len(skillsList) != 5 {
-		t.Errorf("want 5 skills (custom + 4 hub), got %d", len(skillsList))
+	if len(skillsList) != 8 {
+		t.Errorf("want 8 skills (custom + 7 public hub), got %d", len(skillsList))
 	}
 	// Unknown slug → 404 JSON.
 	if code, _ := get(t, hub.A2A, "/a2a/nobody/.well-known/agent-card.json"); code != http.StatusNotFound {

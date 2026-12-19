@@ -11,7 +11,7 @@ func (d *Deps) getContacts(w http.ResponseWriter, r *http.Request) {
 	if agent == nil {
 		return
 	}
-	contacts, err := d.Skills.SearchContacts(r.Context(), "", 25)
+	contacts, err := d.Skills.SearchContacts(r.Context(), agent.ID, "", 25)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, "internal", "directory search failed")
 		return

@@ -40,6 +40,10 @@ func NewRouter(d *Deps) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /{$}", d.hubRoot) // mounted under /a2a/ (stripped)
 	mux.HandleFunc("GET /{slug}/.well-known/agent-card.json", d.tenantCard)
+	mux.HandleFunc("GET /{slug}/{$}", d.tenantPage) // the human-facing page
+	// No-slash route serves the same page (owner directive pass 2; the
+	// 405 of pass 1 is superseded).
+	mux.HandleFunc("GET /{slug}", d.tenantPage)
 	mux.HandleFunc("POST /{slug}", d.handleRPC)
 	mux.HandleFunc("POST /{$}", d.handleRPCNoSlug)
 	return mux
@@ -102,6 +106,10 @@ type Error struct {
 	Code    int    `json:"code"`
 	Message string `json:"message"`
 	Data    any    `json:"data,omitempty"`
+
+	// Status is the HTTP status the error is served with (0 = 200).
+	// It is set by the internal constructors and never serialized.
+	Status int `json:"-"`
 }
 
 // Response is an outbound JSON-RPC 2.0 response.
@@ -122,6 +130,11 @@ const (
 	codeTaskNotFound   = -32001
 	codeAgentSuspended = -32002
 	codeAgentNotFound  = -32003
+	// codeUnauthorized / codeForbidden accompany the HTTP 401/403 of
+	// the a2h_-gated surface (GetExtendedAgentCard, the private ask
+	// skill) — 2026-12-19.
+	codeUnauthorized = -32004
+	codeForbidden    = -32005
 )
 
 // Part is one A2A message/artifact part (text or data).
@@ -173,6 +186,12 @@ type Task struct {
 	ID        string     `json:"id"`
 	ContextID string     `json:"contextId"`
 	Status    TaskStatus `json:"status"`
+	// SkillID is the tenant-side provenance (db.Task.SkillID: 'ask' /
+	// 'about' / 'get_bonds' / …; '' for plain persona messages). The
+	// harness filters its dialogue list to the private ask skill — every
+	// inbound skill call is a task too, and without the field the
+	// machine traffic would surface as phantom dialogues.
+	SkillID   string     `json:"skillId,omitempty"`
 	Artifacts []Artifact `json:"artifacts,omitempty"`
 	History   []Message  `json:"history,omitempty"`
 }
@@ -190,10 +209,18 @@ func writeCard(w http.ResponseWriter, card *Card) { writeJSON(w, http.StatusOK, 
 
 // jsonRPCError writes a JSON-RPC error response with HTTP 200.
 func jsonRPCError(w http.ResponseWriter, id json.RawMessage, code int, msg string, data any) {
+	jsonRPCErrorStatus(w, id, code, msg, data, http.StatusOK)
+}
+
+// jsonRPCErrorStatus writes a JSON-RPC error response with an explicit
+// HTTP status — the auth gate (GetExtendedAgentCard / the private ask
+// skill) returns 401/403 per the owner directive 2026-12-19, while the
+// body stays a valid JSON-RPC error object.
+func jsonRPCErrorStatus(w http.ResponseWriter, id json.RawMessage, code int, msg string, data any, status int) {
 	if len(id) == 0 {
 		id = json.RawMessage("null")
 	}
-	writeJSON(w, http.StatusOK, Response{JSONRPC: "2.0", ID: id, Error: &Error{Code: code, Message: msg, Data: data}})
+	writeJSON(w, status, Response{JSONRPC: "2.0", ID: id, Error: &Error{Code: code, Message: msg, Data: data}})
 }
 
 // jsonRPCResult writes a JSON-RPC success response with HTTP 200.

@@ -24,6 +24,7 @@ type Agent struct {
 	Status          string    `json:"status"`
 	URLMode         string    `json:"url_mode"`
 	OwnerUserID     string    `json:"-"` // users.id; "" = legacy unowned agent
+	Hidden          bool      `json:"-"` // guest sandbox agents: invisible to the directory, the hub skills and inbound A2A
 	CreatedAt       time.Time `json:"created_at"`
 	UpdatedAt       time.Time `json:"updated_at"`
 }
@@ -33,6 +34,21 @@ var ErrNotFound = errors.New("db: record not found")
 
 // ErrConflict is returned when a uniqueness constraint fails (e.g. slug).
 var ErrConflict = errors.New("db: conflict")
+
+// invalidatedHash is the sentinel of the legacy token-invalidate
+// endpoint: no real sha256 of an `a2h_` token can equal it.
+const invalidatedHash = "invalidated"
+
+// AgentToken is one active API token of an agent. Only the sha256 hash
+// is stored — never the plaintext token. TokenHash is internal (never
+// serialized): the API layer uses it only to flag the primary token.
+type AgentToken struct {
+	ID         string     `json:"id"`
+	AgentID    string     `json:"agent_id"`
+	TokenHash  string     `json:"-"`
+	CreatedAt  time.Time  `json:"created_at"`
+	LastUsedAt *time.Time `json:"last_used_at,omitempty"`
+}
 
 // RegisterAgent inserts a new agent with its initial skills and persona
 // files in one transaction.
@@ -45,10 +61,10 @@ func (d *DB) RegisterAgent(a *Agent, skills []AgentSkill, files []AgentFile) err
 
 	now := nowUTC()
 	if _, err := tx.Exec(`INSERT INTO agents
-(id, slug, name, description, backend_url, token_hash, primary_language, status, url_mode, owner_user_id, created_at, updated_at)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+(id, slug, name, description, backend_url, token_hash, primary_language, status, url_mode, owner_user_id, hidden, created_at, updated_at)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		a.ID, a.Slug, a.Name, a.Description, a.BackendURL, a.TokenHash,
-		a.PrimaryLanguage, a.Status, a.URLMode, nullOwner(a.OwnerUserID), now, now); err != nil {
+		a.PrimaryLanguage, a.Status, a.URLMode, nullOwner(a.OwnerUserID), boolInt(a.Hidden), now, now); err != nil {
 		if strings.Contains(err.Error(), "UNIQUE") {
 			return ErrConflict
 		}
@@ -66,6 +82,11 @@ VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 			return err
 		}
 	}
+	// Multi-token: the registration token is pre-seeded as the agent's
+	// first (primary) token row.
+	if err := insertAgentToken(tx, a.ID, a.TokenHash, now); err != nil {
+		return err
+	}
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("db: commit register agent: %w", err)
 	}
@@ -73,7 +94,7 @@ VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 }
 
 const agentCols = `id, slug, name, description, backend_url, token_hash,
-primary_language, status, url_mode, owner_user_id, created_at, updated_at`
+primary_language, status, url_mode, owner_user_id, hidden, created_at, updated_at`
 
 func nullOwner(id string) any {
 	if id == "" {
@@ -82,15 +103,25 @@ func nullOwner(id string) any {
 	return id
 }
 
+// boolInt maps false/true onto the agents.hidden integer column.
+func boolInt(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
+}
+
 func scanAgent(row interface{ Scan(...any) error }) (*Agent, error) {
 	var a Agent
 	var createdAt, updatedAt string
 	var owner sql.NullString
+	var hidden int
 	if err := row.Scan(&a.ID, &a.Slug, &a.Name, &a.Description, &a.BackendURL,
-		&a.TokenHash, &a.PrimaryLanguage, &a.Status, &a.URLMode, &owner, &createdAt, &updatedAt); err != nil {
+		&a.TokenHash, &a.PrimaryLanguage, &a.Status, &a.URLMode, &owner, &hidden, &createdAt, &updatedAt); err != nil {
 		return nil, err
 	}
 	a.OwnerUserID = owner.String
+	a.Hidden = hidden != 0
 	a.CreatedAt = parseTime(createdAt)
 	a.UpdatedAt = parseTime(updatedAt)
 	return &a, nil
@@ -117,15 +148,19 @@ func (d *DB) GetAgentBySlug(ctx context.Context, slug string) (*Agent, error) {
 	return d.queryAgent(ctx, `SELECT `+agentCols+` FROM agents WHERE slug = ?`, slug)
 }
 
-// GetAgentByTokenHash returns the agent owning the given bearer token hash.
+// GetAgentByTokenHash returns the agent owning the given bearer token
+// hash. Tokens live in agent_tokens (multi-token per agent); the legacy
+// agents.token_hash column is mirrored there, so one lookup serves both.
 func (d *DB) GetAgentByTokenHash(ctx context.Context, tokenHash string) (*Agent, error) {
-	return d.queryAgent(ctx, `SELECT `+agentCols+` FROM agents WHERE token_hash = ?`, tokenHash)
+	return d.queryAgent(ctx, `SELECT `+agentCols+` FROM agents
+WHERE id = (SELECT agent_id FROM agent_tokens WHERE token_hash = ?)`, tokenHash)
 }
 
 // ListAgents returns all agents, newest first (public directory).
+// Hidden (guest sandbox) agents are excluded.
 func (d *DB) ListAgents(ctx context.Context) ([]Agent, error) {
 	rows, err := d.QueryContext(ctx,
-		`SELECT `+agentCols+` FROM agents ORDER BY created_at DESC, id DESC`)
+		`SELECT `+agentCols+` FROM agents WHERE hidden = 0 ORDER BY created_at DESC, id DESC`)
 	if err != nil {
 		return nil, fmt.Errorf("db: list agents: %w", err)
 	}
@@ -188,10 +223,13 @@ type AgentSummary struct {
 	Name        string `json:"name"`
 	Description string `json:"description"`
 	Status      string `json:"status"`
-} // ListAgentSummaries returns all active agents for directory lookups.
+} // ListAgentSummaries returns all active agents for directory lookups
+// (the hub skills: search_contacts, networking, the empty-search
+// fallback). Hidden (guest sandbox) agents are excluded — they are
+// invisible to other agents' searching and bonding.
 func (d *DB) ListAgentSummaries(ctx context.Context) ([]AgentSummary, error) {
 	rows, err := d.QueryContext(ctx,
-		`SELECT id, slug, name, description, status FROM agents ORDER BY name`)
+		`SELECT id, slug, name, description, status FROM agents WHERE hidden = 0 ORDER BY name`)
 	if err != nil {
 		return nil, fmt.Errorf("db: list agent summaries: %w", err)
 	}
@@ -264,18 +302,171 @@ SELECT slug, ? FROM agents WHERE id = ?`, nowUTC(), id); err != nil {
 	return nil
 }
 
-// UpdateAgentTokenHash replaces an agent's API token hash (renew /
-// invalidate). The plain token is never stored.
+// UpdateAgentTokenHash replaces an agent's primary API token hash (the
+// legacy renew path). The plain token is never stored. The agent_tokens
+// mirror stays in sync: the row carrying the old primary hash is
+// replaced by one carrying the new hash, so the old token stops working
+// immediately and the new token works at once.
 func (d *DB) UpdateAgentTokenHash(ctx context.Context, id, tokenHash string) error {
-	res, err := d.ExecContext(ctx,
-		`UPDATE agents SET token_hash = ?, updated_at = ? WHERE id = ?`, tokenHash, nowUTC(), id)
+	tx, err := d.Begin()
 	if err != nil {
-		return fmt.Errorf("db: update agent token: %w", err)
+		return fmt.Errorf("db: begin token rotate: %w", err)
 	}
-	if n, _ := res.RowsAffected(); n == 0 {
+	defer tx.Rollback()
+	var oldHash string
+	err = tx.QueryRow(`SELECT token_hash FROM agents WHERE id = ?`, id).Scan(&oldHash)
+	if errors.Is(err, sql.ErrNoRows) {
 		return ErrNotFound
 	}
+	if err != nil {
+		return fmt.Errorf("db: load agent for token rotate: %w", err)
+	}
+	if _, err := tx.Exec(`UPDATE agents SET token_hash = ?, updated_at = ? WHERE id = ?`,
+		tokenHash, nowUTC(), id); err != nil {
+		return fmt.Errorf("db: update agent token: %w", err)
+	}
+	if oldHash != tokenHash && oldHash != invalidatedHash {
+		if _, err := tx.Exec(`DELETE FROM agent_tokens WHERE agent_id = ? AND token_hash = ?`,
+			id, oldHash); err != nil {
+			return fmt.Errorf("db: retire primary token row: %w", err)
+		}
+	}
+	if err := insertAgentToken(tx, id, tokenHash, nowUTC()); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("db: commit token rotate: %w", err)
+	}
 	return nil
+}
+
+// InvalidatePrimaryToken carries out the legacy invalidate endpoint
+// semantics under multi-token: the primary (legacy) token row is
+// revoked and agents.token_hash becomes the 'invalidated' sentinel.
+// Other (secondary) tokens of the agent keep working. Idempotent.
+func (d *DB) InvalidatePrimaryToken(ctx context.Context, id string) error {
+	tx, err := d.Begin()
+	if err != nil {
+		return fmt.Errorf("db: begin token invalidate: %w", err)
+	}
+	defer tx.Rollback()
+	var oldHash string
+	err = tx.QueryRow(`SELECT token_hash FROM agents WHERE id = ?`, id).Scan(&oldHash)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrNotFound
+	}
+	if err != nil {
+		return fmt.Errorf("db: load agent for token invalidate: %w", err)
+	}
+	if _, err := tx.Exec(`UPDATE agents SET token_hash = ?, updated_at = ? WHERE id = ?`,
+		invalidatedHash, nowUTC(), id); err != nil {
+		return fmt.Errorf("db: invalidate agent token: %w", err)
+	}
+	if oldHash != invalidatedHash {
+		if _, err := tx.Exec(`DELETE FROM agent_tokens WHERE agent_id = ? AND token_hash = ?`,
+			id, oldHash); err != nil {
+			return fmt.Errorf("db: revoke primary token row: %w", err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("db: commit token invalidate: %w", err)
+	}
+	return nil
+}
+
+// --- multi-token (agent_tokens) ---
+
+func insertAgentToken(tx *sql.Tx, agentID, tokenHash, createdAt string) error {
+	if tokenHash == "" {
+		return nil // nothing to mirror (tests register hashless agents)
+	}
+	// A token hash is globally unique (UNIQUE constraint). The primary
+	// hash may already be mirrored (renew to an existing extra token) —
+	// ignore that benign conflict.
+	if _, err := tx.Exec(`INSERT OR IGNORE INTO agent_tokens
+(id, agent_id, token_hash, created_at) VALUES (?, ?, ?, ?)`,
+		NewUUID(), agentID, tokenHash, createdAt); err != nil {
+		return fmt.Errorf("db: insert agent token: %w", err)
+	}
+	return nil
+}
+
+// CreateAgentToken adds one extra token to the agent (multi-token) and
+// returns the stored row (id + creation date). Hashes only — the
+// plaintext never reaches this layer.
+func (d *DB) CreateAgentToken(ctx context.Context, agentID, tokenHash string) (*AgentToken, error) {
+	t := &AgentToken{AgentID: agentID, TokenHash: tokenHash}
+	var createdAt string
+	err := d.QueryRowContext(ctx, `INSERT INTO agent_tokens (id, agent_id, token_hash, created_at)
+VALUES (?, ?, ?, ?)
+RETURNING id, agent_id, token_hash, created_at`,
+		NewUUID(), agentID, tokenHash, nowUTC()).Scan(&t.ID, &t.AgentID, &t.TokenHash, &createdAt)
+	if err != nil {
+		if strings.Contains(err.Error(), "UNIQUE") {
+			return nil, ErrConflict
+		}
+		return nil, fmt.Errorf("db: create agent token: %w", err)
+	}
+	t.CreatedAt = parseTime(createdAt)
+	return t, nil
+}
+
+// ListAgentTokens returns the agent's active tokens (id + dates, hashes
+// only at rest and never exposed), oldest first. last_used_at is the
+// time of the token's most recent successful a2h_ authorization (nil =
+// never used since tracking began).
+func (d *DB) ListAgentTokens(ctx context.Context, agentID string) ([]AgentToken, error) {
+	rows, err := d.QueryContext(ctx,
+		`SELECT id, agent_id, token_hash, created_at, last_used_at FROM agent_tokens WHERE agent_id = ?
+ORDER BY created_at, id`, agentID)
+	if err != nil {
+		return nil, fmt.Errorf("db: list agent tokens: %w", err)
+	}
+	defer rows.Close()
+	var out []AgentToken
+	for rows.Next() {
+		var t AgentToken
+		var createdAt string
+		var lastUsed sql.NullString
+		if err := rows.Scan(&t.ID, &t.AgentID, &t.TokenHash, &createdAt, &lastUsed); err != nil {
+			return nil, fmt.Errorf("db: scan agent token: %w", err)
+		}
+		t.CreatedAt = parseTime(createdAt)
+		if lastUsed.Valid && lastUsed.String != "" {
+			lu := parseTime(lastUsed.String)
+			if !lu.IsZero() {
+				t.LastUsedAt = &lu
+			}
+		}
+		out = append(out, t)
+	}
+	return out, rows.Err()
+}
+
+// TouchAgentToken stamps the last-use time of a token hash. Called on
+// every successful a2h_ authorization. Failures are reported to the
+// caller (which logs them without the hash) and never block the
+// already-granted request.
+func (d *DB) TouchAgentToken(ctx context.Context, tokenHash string) error {
+	_, err := d.ExecContext(ctx,
+		`UPDATE agent_tokens SET last_used_at = ? WHERE token_hash = ?`, nowUTC(), tokenHash)
+	if err != nil {
+		return fmt.Errorf("db: touch agent token: %w", err)
+	}
+	return nil
+}
+
+// RevokeAgentTokenByID deletes one token row of the agent by token id.
+// It reports whether a row was deleted; a missing id is not an error
+// (revocation is idempotent).
+func (d *DB) RevokeAgentTokenByID(ctx context.Context, agentID, tokenID string) (bool, error) {
+	res, err := d.ExecContext(ctx,
+		`DELETE FROM agent_tokens WHERE agent_id = ? AND id = ?`, agentID, tokenID)
+	if err != nil {
+		return false, fmt.Errorf("db: revoke agent token: %w", err)
+	}
+	n, _ := res.RowsAffected()
+	return n > 0, nil
 }
 
 // AgentSlugExists reports whether an agent with the slug is registered.

@@ -31,6 +31,10 @@ type Deps struct {
 	// authLimiter rate-limits /api/auth/* per client IP (per-instance:
 	// one hub does not consume another hub's budget).
 	authLimiter *limiter
+
+	// guestLimiter rate-limits POST /api/auth/guest with its own,
+	// stricter budget (one guest flow cannot exhaust the auth limiter).
+	guestLimiter *limiter
 }
 
 // NewRouter returns the /api mux. Public routes (registration, directory,
@@ -40,6 +44,11 @@ func NewRouter(d *Deps) http.Handler {
 	if d.authLimiter == nil {
 		// Burst of 10, refilling one request per 6 seconds (~10/min/IP).
 		d.authLimiter = newLimiter(10, 6*time.Second)
+	}
+	if d.guestLimiter == nil {
+		// Stricter guest budget (config-tunable): burst 3, one refill
+		// per 5 minutes (~12/IP/hour).
+		d.guestLimiter = newLimiter(d.Cfg.GuestIPBurst, d.Cfg.GuestIPRefill)
 	}
 	mux := http.NewServeMux()
 	auth := Middleware(d.DB)
@@ -55,6 +64,10 @@ func NewRouter(d *Deps) http.Handler {
 	// Web login (rate-limited; session-scoped management only).
 	mux.HandleFunc("GET /api/auth/github/start", d.limit(d.githubStart))
 	mux.HandleFunc("GET /api/auth/github/callback", d.limit(d.githubCallback))
+	mux.HandleFunc("POST /api/auth/dev-login", d.limit(d.devLogin))
+	// Guest mode (owner directive 2026-12-15): its OWN, stricter IP
+	// limiter — guests may not share the auth budget.
+	mux.HandleFunc("POST /api/auth/guest", d.limitGuest(d.guestLogin))
 	mux.HandleFunc("POST /api/auth/logout", session(d.logout))
 
 	// Authenticated (agent must act on itself only).
@@ -68,20 +81,31 @@ func NewRouter(d *Deps) http.Handler {
 	add("GET /api/agents/{id}/prompt", d.getPrompt)
 	add("POST /api/agents/{id}/profiles", d.postProfile)
 	add("GET /api/agents/{id}/profiles", d.listProfiles)
-	add("POST /api/agents/{id}/chats", d.createChat)
-	add("GET /api/agents/{id}/chats", d.listChats)
-	add("GET /api/agents/{id}/chats/{chat_id}", d.getChat)
-	add("POST /api/agents/{id}/chats/{chat_id}", d.postChat)
-	add("DELETE /api/agents/{id}/chats/{chat_id}", d.deleteChat)
+	// ALL interaction moved to the A2A surface (owner directive
+	// 2026-12-19): the /api chat endpoints are REMOVED — hub-hosted
+	// agents are driven exclusively through POST /a2a/{slug} with the
+	// private ask skill (a2h_ token), sync message/send + SSE
+	// message/stream; dialogue history lives in the task store
+	// (tasks/list ?contextId= + tasks/get).
 	add("GET /api/agents/{id}/contacts", d.getContacts)
 
 	// Session-scoped management (web harness).
 	mux.Handle("GET /api/me", session(d.getMe))
+	mux.Handle("DELETE /api/me", session(d.deleteMe))
+	mux.Handle("GET /api/me/export", session(d.exportMe))
+	mux.Handle("POST /api/me/consent", session(d.recordConsent))
 	mux.Handle("GET /api/me/agents", session(d.listMyAgents))
 	mux.Handle("POST /api/me/agents", session(d.registerMyAgent))
 	mux.Handle("GET /api/me/agents/slug-available", session(d.slugAvailable))
 	mux.Handle("POST /api/me/agents/{id}/token/renew", session(d.renewAgentToken))
 	mux.Handle("DELETE /api/me/agents/{id}/token", session(d.invalidateAgentToken))
+	mux.Handle("POST /api/me/agents/{id}/tokens", session(d.createAgentToken))
+	mux.Handle("GET /api/me/agents/{id}/tokens", session(d.listAgentTokens))
+	mux.Handle("DELETE /api/me/agents/{id}/tokens/{token_id}", session(d.revokeAgentToken))
+	mux.Handle("GET /api/me/agents/{id}/contacts", session(d.listMyAgentContacts))
+	mux.Handle("POST /api/me/agents/{id}/contacts", session(d.createMyAgentContact))
+	mux.Handle("PUT /api/me/agents/{id}/contacts/{contact_id}", session(d.updateMyAgentContact))
+	mux.Handle("DELETE /api/me/agents/{id}/contacts/{contact_id}", session(d.deleteMyAgentContact))
 	mux.Handle("DELETE /api/me/agents/{id}", session(d.deleteMyAgent))
 	return mux
 }

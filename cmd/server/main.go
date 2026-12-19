@@ -61,7 +61,12 @@ func main() {
 	llmClient := llm.NewClient(cfg.LLMURL, cfg.LLMModel, cfg.LLMAPIKey)
 	executor := &skills.Executor{DB: database}
 	assembler := persona.NewAssembler(database)
-	engine := &chat.Engine{LLM: llmClient, Skills: executor, MaxCtxTokens: cfg.MaxCtxTokens}
+	engine := &chat.Engine{
+		LLM:          llmClient,
+		Skills:       executor,
+		MaxCtxTokens: cfg.MaxCtxTokens,
+		MaxTokens:    cfg.LLMMaxTokens,
+	}
 	a2aDeps := &a2a.Deps{
 		Cfg:     cfg,
 		DB:      database,
@@ -70,6 +75,9 @@ func main() {
 		Skills:  executor,
 		LLM:     llmClient,
 	}
+	// Agent-to-agent outreach: the a2a package implements the sender
+	// the contact_agent skill dispatches through.
+	executor.Sender = a2aDeps
 
 	mux := http.NewServeMux()
 	mux.Handle("/api/", api.NewRouter(&api.Deps{

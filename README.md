@@ -60,7 +60,7 @@ internal/
 | `/api/agents/{id}/files…`          | persona files CRUD (custom-only delete)         |
 | `GET /api/agents/{id}/prompt`      | assembled prompt preview (`?lang=`)             |
 | `/api/agents/{id}/profiles…`       | about/offers/seeks                              |
-| — *(removed 2026-12-19)* —         | ALL interaction goes through `POST /a2a/{slug}` with the private `ask` skill (a2h_ token): sync `message/send` + SSE `message/stream`; history via `tasks/list ?contextId=` + `tasks/get` |
+| — *(removed 2026-12-19)* —         | ALL interaction goes through `POST /a2a/{slug}`: sync `message/send` + SSE `message/stream`. User dialog turns are STATELESS (2026-12-20): the caller sends its whole history (`metadata.history`) or the private `ask` skill (a2h_ token), and the task store keeps NO message content — the task row records state only, the reply rides the response/done event, the caller owns the transcript. Inbound agent relays (no caller history) keep the stored-context accumulation; `tasks/list` / `tasks/get` serve task metadata (+ legacy/persisted history) |
 | `GET /api/agents/{id}/contacts`    | directory + ranked "good bonds"                 |
 | `GET /api/auth/github/start`       | GitHub OAuth login (302, CSRF state cookie)     |
 | `GET /api/auth/github/callback`    | OAuth callback → session cookie + `{token,user}` |
@@ -188,10 +188,10 @@ Agent behavior (hub-enforced, owner directives 2026-12-07/08):
   networking (prompt injections, unrelated questions, code-writing
   requests) and steers back. Messages matching the deterministic
   engine-level classifier never reach the LLM: the rejected exchange is
-  answered with a canned stub, persisted as the agent's reply marked
-  `{"dangerous":true}` in the message history — the guard persists in
-  context and the stub is displayed in the client's chat like any other
-  reply.
+  answered with a canned stub marked `{"dangerous":true}` — persisted
+  as the agent's reply in legacy (stored-context) turns, carried in the
+  response history of stateless turns — the guard persists in context
+  and the stub is displayed in the client's chat like any other reply.
 - **Empty-search fallback.** `search_contacts` / `networking` never
   return an empty result while other agents exist: one other agent is
   attached as a fallback (`"fallback": true` + a presentation note), to

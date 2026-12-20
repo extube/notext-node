@@ -1,12 +1,14 @@
 // The message/stream transport of the A2A surface (2026-12-19): the
-// PRIVATE ask skill streams its reply token-by-token over SSE,
-// mirroring the /api chat stream (delta / phase / done / error events,
-// `: ping` heartbeats). The sync message/send stays as the fallback —
-// the persisted task/history are byte-identical for the same input:
-// the user message is persisted BEFORE the first delta, the reply is
-// persisted EXACTLY ONCE when generation completes, and a client
-// disconnect mid-stream never aborts generation (the stream is a view,
-// not the source of truth).
+// PRIVATE ask skill streams its reply token-by-token over SSE
+// (delta / phase / done / error events, `: ping` heartbeats). The sync
+// message/send stays as the fallback.
+//
+// Streaming turns are STATELESS (2026-12-20): the ask skill is an
+// independent request, and a no-skill turn with a caller-supplied
+// history (metadata.history) is a user dialog turn — in both cases NO
+// message content is persisted; the task store keeps task metadata
+// only, and the reply rides the done event. A client disconnect
+// mid-stream loses the reply (the caller owns the transcript).
 package a2a
 
 import (
@@ -19,6 +21,7 @@ import (
 
 	"a2ahub/internal/chat"
 	"a2ahub/internal/db"
+	"a2ahub/internal/llm"
 	"a2ahub/internal/skills"
 )
 
@@ -33,10 +36,13 @@ const a2aStreamHeartbeat = 15 * time.Second
 const a2aStreamGenTimeout = 5 * time.Minute
 
 // messageStream handles the JSON-RPC method message/stream for a
-// tenant. Only the private ask skill streams today: a message/stream
-// without skill → a clean invalid-request error. Auth (a2h_ bearer of
-// any registered agent) is enforced BEFORE the stream opens — the
-// failure is a plain JSON-RPC error with HTTP 401/403.
+// tenant. Two turn shapes stream today, both STATELESS (no message
+// content is persisted): the private ask skill (a2h_ token required)
+// and a no-skill user dialog turn carrying a caller-supplied history
+// (metadata.history — the persona engine answers from the request
+// alone). Anything else → a clean invalid-request error. Auth (a2h_
+// bearer of any registered agent) is enforced BEFORE the stream opens
+// — the failure is a plain JSON-RPC error with HTTP 401/403.
 func (d *Deps) messageStream(w http.ResponseWriter, r *http.Request, agent *db.Agent, req Request) {
 	if _, rpcErr := d.rpcAuth(r); rpcErr != nil {
 		jsonRPCErrorStatus(w, req.ID, rpcErr.Code, rpcErr.Message, rpcErr.Data, rpcErr.Status)
@@ -53,14 +59,23 @@ func (d *Deps) messageStream(w http.ResponseWriter, r *http.Request, agent *db.A
 		return
 	}
 	skill := skillRequested(msg)
-	if skill != skills.SkillAsk {
+	hist, stateless := clientHistory(msg.Metadata)
+	if skill == skills.SkillAsk {
+		stateless = true // the ask skill is an independent request
+	}
+	if skill != "" && skill != skills.SkillAsk {
 		jsonRPCError(w, req.ID, codeInvalidRequest,
-			"message/stream currently streams only the ask skill (a2h_ token required)", nil)
+			"message/stream currently streams only the ask skill or a stateless dialog turn", nil)
+		return
+	}
+	if skill == "" && !stateless {
+		jsonRPCError(w, req.ID, codeInvalidRequest,
+			"message/stream without the ask skill requires a caller-supplied history (metadata.history)", nil)
 		return
 	}
 
 	question := strings.TrimSpace(msg.Text())
-	if question == "" {
+	if question == "" && skill == skills.SkillAsk {
 		if args, err := skillArgs(msg); err == nil && args != "" && args != "{}" {
 			var probe struct {
 				Question string `json:"question"`
@@ -71,15 +86,21 @@ func (d *Deps) messageStream(w http.ResponseWriter, r *http.Request, agent *db.A
 		}
 	}
 	if question == "" {
-		question = "Seek new community or people relevant to this agent's profile."
+		if skill == skills.SkillAsk {
+			question = "Seek new community or people relevant to this agent's profile."
+		} else {
+			jsonRPCError(w, req.ID, codeInvalidParams, "message must carry text", nil)
+			return
+		}
 	}
 
-	// Task + user message persisted BEFORE the stream opens (a
-	// disconnect never loses them).
+	// The task row is persisted BEFORE the stream opens (a disconnect
+	// never loses the task record) — but NO message content: streaming
+	// turns are stateless, the caller owns the transcript.
 	task := &db.Task{
 		AgentID:   agent.ID,
 		ContextID: msg.ContextID,
-		SkillID:   skills.SkillAsk,
+		SkillID:   skill,
 		State:     stateSubmitted,
 	}
 	if task.ContextID == "" {
@@ -91,14 +112,8 @@ func (d *Deps) messageStream(w http.ResponseWriter, r *http.Request, agent *db.A
 		return
 	}
 	_ = d.DB.UpdateTaskState(r.Context(), task.ID, stateWorking, "")
-	if err := d.DB.AppendTaskMessage(r.Context(), &db.TaskMessage{
-		TaskID: task.ID, Role: "user",
-		Parts: db.JSONMarshal(msgPartsForStorage(msg.Parts)),
-	}); err != nil {
-		slog.Error("a2a: append task message failed", slog.Any("err", err))
-	}
 
-	d.streamAsk(w, r, agent, task, question, req.ID)
+	d.streamAsk(w, r, agent, task, question, stateless, hist, req.ID)
 }
 
 // sseEvent is one queued stream event.
@@ -107,13 +122,13 @@ type sseEvent struct {
 	data any
 }
 
-// streamAsk runs the ask generation detached from the request context
-// and drains the event queue into the SSE writer. The pattern mirrors
-// the /api chat stream: the producer never blocks on a dead client
-// (its sends select on the detached generation context), and after a
-// client disconnect the writer keeps DRAINING the queue until the
-// generation completes and persists.
-func (d *Deps) streamAsk(w http.ResponseWriter, r *http.Request, agent *db.Agent, task *db.Task, question string, id json.RawMessage) {
+// streamAsk runs the generation detached from the request context and
+// drains the event queue into the SSE writer. The pattern mirrors the
+// /api chat stream: the producer never blocks on a dead client (its
+// sends select on the detached generation context). Streaming turns
+// are stateless — a disconnect mid-stream loses the reply (nothing is
+// persisted); the task record completes regardless.
+func (d *Deps) streamAsk(w http.ResponseWriter, r *http.Request, agent *db.Agent, task *db.Task, question string, stateless bool, clientHist []llm.Message, id json.RawMessage) {
 	fl, ok := w.(http.Flusher)
 	if !ok {
 		jsonRPCError(w, id, codeInternalError, "streaming unsupported", nil)
@@ -127,7 +142,8 @@ func (d *Deps) streamAsk(w http.ResponseWriter, r *http.Request, agent *db.Agent
 
 	// The generation context is DETACHED from the request: a client
 	// disconnect mid-stream must NOT abort generation — the run
-	// finishes server-side and the reply is persisted anyway.
+	// finishes server-side (the task record completes; nothing
+	// content-bearing is persisted).
 	genCtx, cancelGen := context.WithTimeout(context.WithoutCancel(r.Context()), a2aStreamGenTimeout)
 	defer cancelGen()
 
@@ -144,19 +160,24 @@ func (d *Deps) streamAsk(w http.ResponseWriter, r *http.Request, agent *db.Agent
 			Delta: func(text string) { send("delta", map[string]any{"text": text}) },
 			Phase: func(tool string) { send("phase", map[string]any{"tool": tool}) },
 		}
-		if rpcErr := d.runAskLoop(genCtx, agent, task, question, &handler); rpcErr != nil {
+		reply, rpcErr := d.runAskLoop(genCtx, agent, task, question, stateless, clientHist, &handler)
+		if rpcErr != nil {
 			send("error", map[string]any{"error": map[string]string{
 				"code": "internal", "message": rpcErr.Message}})
 			return
 		}
-		// The reply and the completed state are already persisted by
-		// runAskLoop — the done event carries the full task (history
-		// incl. the reply, artifacts).
+		// The completed state is recorded by runAskLoop; the reply
+		// itself rides the done event (stateless: the task stores no
+		// message content — the response history carries [user
+		// question, agent reply], in memory).
 		result, bErr := d.buildTaskResult(genCtx, agent, task, stateCompleted)
 		if bErr != nil {
 			send("error", map[string]any{"error": map[string]string{
 				"code": "internal", "message": bErr.Message}})
 			return
+		}
+		if stateless {
+			result.History = turnHistory(question, reply, "")
 		}
 		send("done", result)
 	}()
@@ -170,8 +191,9 @@ func (d *Deps) streamAsk(w http.ResponseWriter, r *http.Request, agent *db.Agent
 		select {
 		case <-r.Context().Done():
 			// Client gone mid-stream: drain to the end so the detached
-			// generation completes and persists (the done/error event
-			// of a dead consumer is discarded).
+			// generation completes and the task record closes (the
+			// done/error event of a dead consumer is discarded — the
+			// reply is lost, the caller owns the transcript).
 			for range events {
 			}
 			return

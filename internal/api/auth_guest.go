@@ -274,6 +274,49 @@ func (d *Deps) guestCreate(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// guestPasskeyMint handles POST /api/me/passkeys (session): a guest
+// creates ONE new passkey from the settings — the plaintext rides the
+// answer ONCE (shown-once discipline, hashes only at rest). Guest-only
+// (the other kinds authenticate by GitHub / device binding); a cap
+// bounds the passkey pool.
+func (d *Deps) guestPasskeyMint(w http.ResponseWriter, r *http.Request) {
+	user := d.requireUser(w, r)
+	if user == nil {
+		return
+	}
+	if user.Kind != db.UserKindGuest {
+		writeErr(w, http.StatusForbidden, "not_guest",
+			"only guest accounts mint passkeys — GitHub users log in by GitHub, demos by the device binding")
+		return
+	}
+	var n int
+	if err := d.DB.QueryRowContext(r.Context(),
+		`SELECT COUNT(*) FROM user_passkeys WHERE user_id = ?`, user.ID).Scan(&n); err != nil {
+		slog.Error("api: passkey count failed", slog.Any("err", err))
+		writeErr(w, http.StatusInternalServerError, "internal", "mint failed")
+		return
+	}
+	const passkeyCap = 10
+	if n >= passkeyCap {
+		writeErr(w, http.StatusConflict, "passkey_limit",
+			"the passkey pool is full (10) — a passkey cannot be removed in v1")
+		return
+	}
+	passkey, err := generatePasskey()
+	if err != nil {
+		slog.Error("api: passkey generation failed", slog.Any("err", err))
+		writeErr(w, http.StatusInternalServerError, "internal", "mint failed")
+		return
+	}
+	if err := d.DB.CreateUserPasskeys(r.Context(), user.ID, []string{hashPasskey(passkey)}); err != nil {
+		slog.Error("api: passkey store failed", slog.Any("err", err))
+		writeErr(w, http.StatusInternalServerError, "internal", "mint failed")
+		return
+	}
+	slog.Info("api: guest passkey minted", slog.String("user_id", user.ID))
+	writeJSON(w, http.StatusCreated, map[string]any{"passkey": passkey})
+}
+
 // guestPasskeyLogin handles POST /api/auth/passkey {passkey}: resolves
 // the passkey's hash to its user and issues a session (the standard
 // tail — no passkeys ride a login answer).

@@ -89,6 +89,7 @@ func NewRouter(d *Deps) http.Handler {
 	// with its own limiter.
 	mux.HandleFunc("POST /api/auth/guest", d.limitGuest(d.guestCreate))
 	mux.HandleFunc("POST /api/auth/passkey", d.limitPasskey(d.guestPasskeyLogin))
+	mux.HandleFunc("POST /api/me/passkeys", session(d.guestPasskeyMint))
 	mux.HandleFunc("POST /api/auth/logout", session(d.logout))
 
 	// Authenticated (agent must act on itself only).

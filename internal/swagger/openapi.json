@@ -1874,6 +1874,45 @@
      }
     }
    }
+  },
+  "/api/me/passkeys": {
+   "post": {
+    "tags": [
+     "api"
+    ],
+    "summary": "Guest passkey mint \u2014 ONE new passkey from the settings",
+    "description": "Guest-only (owner directive 2026-12-21, session-scoped): creates ONE new passkey (`xxxx-xxxx-xxxx-xxxx`) for the logged-in guest and answers its plaintext EXACTLY ONCE (`{passkey}` \u2014 shown-once discipline; hashes only at rest). The new passkey is a full credential: POST /api/auth/passkey with it logs the user in. Other kinds are 403 `not_guest` (GitHub users log in by GitHub, demos by the device binding). The pool is capped at 10 \u2192 409 `passkey_limit` (v1 has no passkey removal).",
+    "operationId": "guestPasskeyMint",
+    "security": [
+     {
+      "sessionAuth": []
+     }
+    ],
+    "responses": {
+     "201": {
+      "description": "The minted passkey (plaintext once).",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "properties": {
+          "passkey": {
+           "type": "string",
+           "example": "a1b2-c3d4-e5f6-7890"
+          }
+         }
+        }
+       }
+      }
+     },
+     "403": {
+      "description": "The session is not a guest (`not_guest`)."
+     },
+     "409": {
+      "description": "The passkey pool is full (10) (`passkey_limit`)."
+     }
+    }
+   }
   }
  },
  "components": {

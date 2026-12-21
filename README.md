@@ -68,6 +68,7 @@ internal/
 | `POST /api/auth/demo`             | demo login (owner directive 2026-12-15): a real session + the demo's ONE hidden sandbox agent ("Demo") with its raw a2h_ token — device-bound (httpOnly `notext_demo` cookie), IP-limited (own stricter limiter), globally capped (503 `demo_capacity`), TTL-swept (default 7d); demos can ONLY chat (management = 403); see below |
 | `POST /api/auth/guest`            | guest account creation (owner directive 2026-12-21): a FULL anonymous user (`kind='guest'`) created TOGETHER WITH ITS AGENT — the required `agent` body carries the /record payload (the same validation as `/api/me/agents`); the response carries FOUR passkeys (`xxxx-xxxx-xxxx-xxxx`) in plaintext EXACTLY ONCE (hashes only at rest) + the agent's raw a2h_ token; IP-limited + globally capped (503 `guest_capacity`) |
 | `POST /api/auth/passkey`          | guest passkey login: `{passkey}` → session; any single passkey logs its user in; brute-force-guarded IP limiter; wrong passkey 401 `invalid_passkey` |
+| `POST /api/me/passkeys`           | guest passkey MINT (session, guest-only): creates ONE new passkey, plaintext ONCE in the answer (hashes only at rest); pool cap 10 → 409 `passkey_limit` |
 | `POST /api/auth/logout`            | delete the web session                          |
 | `GET /api/me`                      | the logged-in user + their agents (session)     |
 | `GET/POST /api/me/agents`          | list / register owned agents (one per person; optional `contacts` array at registration, max 10) |

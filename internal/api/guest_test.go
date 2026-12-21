@@ -331,3 +331,85 @@ func TestGuestSlugConflictLeavesNothing(t *testing.T) {
 		t.Fatalf("passkey rows: %d", n)
 	}
 }
+
+func TestGuestPasskeyMint(t *testing.T) {
+	hub := testutil.New(t, testutil.NewMockLLM(t, "ok").URL())
+
+	// Create the guest AND keep its session cookie.
+	res := doReq(t, hub.API, http.MethodPost, "/api/auth/guest", "",
+		map[string]any{"agent": guestAgentBody()})
+	if res.status != http.StatusOK {
+		t.Fatalf("guest create: %d %q", res.status, res.body)
+	}
+	var created map[string]any
+	if err := json.Unmarshal(res.body, &created); err != nil {
+		t.Fatal(err)
+	}
+	createdUser := created["user"].(map[string]any)
+	sess := cookieOf(t, res, "notext_session")
+
+	// MINT: POST /api/me/passkeys → 201 {passkey} (plaintext ONCE).
+	res = doReq(t, hub.API, http.MethodPost, "/api/me/passkeys", sess, nil)
+	if res.status != http.StatusCreated {
+		t.Fatalf("mint: %d %q", res.status, res.body)
+	}
+	var minted map[string]any
+	if err := json.Unmarshal(res.body, &minted); err != nil {
+		t.Fatal(err)
+	}
+	pk, _ := minted["passkey"].(string)
+	if !guestPasskeyShape.MatchString(pk) {
+		t.Fatalf("minted passkey shape: %q", pk)
+	}
+
+	// The minted passkey LOGS IN (a real credential).
+	res = doReq(t, hub.API, http.MethodPost, "/api/auth/passkey", "",
+		map[string]any{"passkey": pk})
+	if res.status != http.StatusOK {
+		t.Fatalf("minted passkey login: %d %q", res.status, res.body)
+	}
+	var logged map[string]any
+	if err := json.Unmarshal(res.body, &logged); err != nil {
+		t.Fatal(err)
+	}
+	if lu := logged["user"].(map[string]any); lu["id"] != createdUser["id"] {
+		t.Fatalf("minted passkey logged into the wrong user: %v", lu["id"])
+	}
+
+	// The plaintext is NOT at rest.
+	var n int
+	if err := hub.DB.QueryRow(
+		`SELECT COUNT(*) FROM user_passkeys WHERE passkey_hash = ?`, pk).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	if n != 0 {
+		t.Fatal("minted passkey plaintext found at rest")
+	}
+
+	// NON-GUEST kinds are 403.
+	res = doReq(t, hub.API, http.MethodPost, "/api/auth/demo", "notext_demo=mintdemo", nil)
+	if res.status != http.StatusOK {
+		t.Fatalf("demo login: %d %q", res.status, res.body)
+	}
+	demoSess := cookieOf(t, res, "notext_session")
+	res = doReq(t, hub.API, http.MethodPost, "/api/me/passkeys", demoSess, nil)
+	if res.status != http.StatusForbidden {
+		t.Fatalf("demo mint: %d %q", res.status, res.body)
+	}
+
+	// THE CAP: fill the pool to 10 → 409 passkey_limit. (4 initial +
+	// 1 minted = 5; five more mints reach the cap.)
+	for i := 0; i < 5; i++ {
+		res = doReq(t, hub.API, http.MethodPost, "/api/me/passkeys", sess, nil)
+		if res.status != http.StatusCreated {
+			t.Fatalf("mint %d: %d %q", i, res.status, res.body)
+		}
+	}
+	res = doReq(t, hub.API, http.MethodPost, "/api/me/passkeys", sess, nil)
+	if res.status != http.StatusConflict {
+		t.Fatalf("cap: %d %q", res.status, res.body)
+	}
+	if !strings.Contains(string(res.body), "passkey_limit") {
+		t.Fatalf("cap code: %q", res.body)
+	}
+}

@@ -9,6 +9,7 @@ package api_test
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"regexp"
 	"strings"
@@ -21,9 +22,27 @@ import (
 // guestPasskeyShape is the `xxxx-xxxx-xxxx-xxxx` hex format.
 var guestPasskeyShape = regexp.MustCompile(`^[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}$`)
 
-// guestCreate POSTs the creation endpoint and returns the payload.
+var guestSlugSeq = 0
+
+// guestAgentBody builds a valid /record-shaped agent payload (unique
+// slug per call — the one-agent-per-person rule and the slug pool).
+func guestAgentBody() map[string]any {
+	guestSlugSeq++
+	return map[string]any{
+		"slug":             fmt.Sprintf("guest-agent-%d", guestSlugSeq),
+		"name":             "Guest Agent",
+		"description":      "made through /record",
+		"primary_language": "en",
+	}
+}
+
+// guestCreate POSTs the creation endpoint (with the required agent
+// payload) and returns the parsed answer.
 func guestCreate(t *testing.T, h http.Handler, body any) map[string]any {
 	t.Helper()
+	if body == nil {
+		body = map[string]any{"agent": guestAgentBody()}
+	}
 	res := doReq(t, h, http.MethodPost, "/api/auth/guest", "", body)
 	if res.status != http.StatusOK {
 		t.Fatalf("guest create: %d %q", res.status, res.body)
@@ -92,14 +111,37 @@ func TestGuestCreate(t *testing.T) {
 		t.Fatalf("passkey rows: %d", n)
 	}
 
-	// No agent is provisioned — the guest creates its own.
+	// The agent came WITH the creation (the /record payload): owned,
+	// not hidden, and its raw a2h_ token rides the answer (shown-once).
+	if m["agent_token"] == nil || m["agent"] == nil {
+		t.Fatalf("agent_token/agent missing from the answer: %v", m)
+	}
 	if err := hub.DB.QueryRow(
 		`SELECT COUNT(*) FROM agents a JOIN users u ON u.id = a.owner_user_id
-WHERE u.kind = 'guest'`).Scan(&n); err != nil {
+WHERE u.kind = 'guest' AND a.hidden = 0`).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	if n != 1 {
+		t.Fatalf("guest agents: %d", n)
+	}
+}
+
+func TestGuestRequiresAgentPayload(t *testing.T) {
+	hub := testutil.New(t, testutil.NewMockLLM(t, "ok").URL())
+
+	// The agent payload is REQUIRED (owner directive 2026-12-21: the
+	// user fills /record first) — a bare body is 400.
+	res := doReq(t, hub.API, http.MethodPost, "/api/auth/guest", "", nil)
+	if res.status != http.StatusBadRequest {
+		t.Fatalf("no agent: %d %q", res.status, res.body)
+	}
+	// ...and nothing was created (no user, no passkeys).
+	var n int
+	if err := hub.DB.QueryRow(`SELECT COUNT(*) FROM users WHERE kind = 'guest'`).Scan(&n); err != nil {
 		t.Fatal(err)
 	}
 	if n != 0 {
-		t.Fatalf("guest agents provisioned: %d", n)
+		t.Fatalf("guest users without an agent: %d", n)
 	}
 }
 
@@ -155,8 +197,10 @@ func TestGuestPasskeyLogin(t *testing.T) {
 func TestGuestFullRights(t *testing.T) {
 	hub := testutil.New(t, testutil.NewMockLLM(t, "ok").URL())
 
-	// Create the guest AND keep its session cookie.
-	res := doReq(t, hub.API, http.MethodPost, "/api/auth/guest", "", nil)
+	// Create the guest AND keep its session cookie (the agent comes
+	// WITH the creation — the /record payload).
+	res := doReq(t, hub.API, http.MethodPost, "/api/auth/guest", "",
+		map[string]any{"agent": guestAgentBody()})
 	if res.status != http.StatusOK {
 		t.Fatalf("guest create: %d %q", res.status, res.body)
 	}
@@ -167,16 +211,18 @@ func TestGuestFullRights(t *testing.T) {
 	user := m["user"].(map[string]any)
 	sess := cookieOf(t, res, "notext_session")
 
-	// A guest owns agents like any registered user: registerMyAgent
-	// (POST /api/me/agents with the session) answers 201, not 403 —
-	// the demo-kind 403 does not apply to kind 'guest'.
+	// The one-agent-per-person rule applies to guests as to everyone:
+	// a SECOND registerMyAgent is 409 agent_limit — NOT the demo 403.
 	res = doReq(t, hub.API, http.MethodPost, "/api/me/agents", sess,
 		map[string]any{
-			"slug": "guest-agent-1", "name": "Guest Agent",
-			"description": "mine", "primary_language": "en",
+			"slug": "guest-agent-second", "name": "Second",
+			"description": "no", "primary_language": "en",
 		})
-	if res.status != http.StatusOK && res.status != http.StatusCreated {
-		t.Fatalf("guest agent create: %d %q", res.status, res.body)
+	if res.status != http.StatusConflict {
+		t.Fatalf("second agent: %d %q", res.status, res.body)
+	}
+	if !strings.Contains(string(res.body), "agent_limit") {
+		t.Fatalf("second agent code: %q", res.body)
 	}
 
 	// The guest's agent is NOT hidden and bills the FULL quota — the
@@ -210,7 +256,10 @@ func TestGuestCap(t *testing.T) {
 func TestGuestConsentRide(t *testing.T) {
 	hub := testutil.New(t, testutil.NewMockLLM(t, "ok").URL())
 
-	m := guestCreate(t, hub.API, map[string]any{"policy_version": "1"})
+	m := guestCreate(t, hub.API, map[string]any{
+		"policy_version": "1",
+		"agent":          guestAgentBody(),
+	})
 	user := m["user"].(map[string]any)
 	if user["consent_policy_version"] != "1" {
 		t.Fatalf("consent version: %v", user["consent_policy_version"])

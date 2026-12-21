@@ -29,6 +29,7 @@ import (
 	"time"
 
 	"a2ahub/internal/db"
+	"a2ahub/internal/skills"
 )
 
 // guestPasskeyRe validates a normalized passkey: exactly 16 hex chars
@@ -96,40 +97,46 @@ func (d *Deps) limitBy(l *limiter, message string, next http.HandlerFunc) http.H
 	}
 }
 
-// readConsentBody decodes the optional {policy_version} consent body
-// (task 248 — old clients send none; a malformed NON-empty body is not
-// a consent).
-func readConsentBody(r *http.Request) (policyVersion string) {
+// guestConsentBody decodes the creation body: the optional
+// {policy_version} consent (task 248) plus the REQUIRED agent payload —
+// the guest account is created TOGETHER with its first agent (owner
+// directive 2026-12-21: the user fills the /record form first; a guest
+// without an agent never exists).
+func readGuestBody(r *http.Request) (policyVersion string, agent *registerBody) {
 	var body struct {
-		PolicyVersion string `json:"policy_version"`
+		PolicyVersion string        `json:"policy_version"`
+		Agent         *registerBody `json:"agent"`
 	}
 	if r.Body != nil {
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil && err != io.EOF {
 			body.PolicyVersion = ""
 		}
 	}
-	return strings.TrimSpace(body.PolicyVersion)
+	return strings.TrimSpace(body.PolicyVersion), body.Agent
 }
 
 // guestCreate handles POST /api/auth/guest: creates a fresh guest user
 // (kind 'guest', login guest-<8hex>, name "Guest") with FOUR passkeys,
-// issues a session (the same a2u_ tail as the GitHub callback) and
-// answers the passkeys in plaintext — THE ONLY time they exist outside
-// the hash. No agent is provisioned: the guest creates and manages its
-// own agents like any registered user.
+// registers its FIRST AGENT from the required `agent` body (the /record
+// form — the same buildAgent validation as POST /api/me/agents;
+// owner directive 2026-12-21: a guest exists only WITH an agent), and
+// issues a session (the same a2u_ tail as the GitHub callback). The
+// answer carries the passkeys in plaintext — THE ONLY time they exist
+// outside the hash — plus the agent's raw a2h_ token (shown-once, like
+// the demo answer).
 func (d *Deps) guestCreate(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 
-	// The entry consent (task 248): persist BEFORE the passkey tail so
-	// the acceptance is never lost to a later failure.
-	policyVersion := readConsentBody(r)
+	// The body: the consent version + the REQUIRED agent payload.
+	policyVersion, agentPayload := readGuestBody(r)
 	if policyVersion != "" && !consentVersionRe.MatchString(policyVersion) {
 		writeErr(w, http.StatusBadRequest, "invalid_consent",
 			"consent policy version must be 1-64 chars [0-9A-Za-z._-]")
 		return
 	}
 
-	// The global guest cap (fail closed, no eviction).
+	// The global guest cap (fail closed, no eviction) BEFORE any
+	// validation work or row creation.
 	n, err := d.DB.CountUsersByKind(ctx, db.UserKindGuest)
 	if err != nil {
 		slog.Error("api: guest count failed", slog.Any("err", err))
@@ -139,6 +146,28 @@ func (d *Deps) guestCreate(w http.ResponseWriter, r *http.Request) {
 	if n >= d.Cfg.GuestMaxUsers {
 		writeErr(w, http.StatusServiceUnavailable, "guest_capacity",
 			"the hub's guest capacity is exhausted — try again later")
+		return
+	}
+
+	// The agent payload is REQUIRED (owner directive 2026-12-21: the
+	// user fills the /record form first; a guest exists only WITH its
+	// agent). The SAME validation as POST /api/me/agents — slug shape,
+	// contacts, url_mode — runs BEFORE any row is created (a failed
+	// request leaves nothing behind).
+	if agentPayload == nil {
+		writeErr(w, http.StatusBadRequest, "bad_request",
+			"the guest account is created together with its agent — fill the /record form and send the agent payload")
+		return
+	}
+	agentPayload.Slug = strings.TrimSpace(agentPayload.Slug)
+	if !d.rejectBadSlug(w, r, agentPayload.Slug) {
+		return
+	}
+	if !d.rejectBadRegistrationContacts(w, &agentPayload.Contacts) {
+		return
+	}
+	agent, agentToken, ok := d.buildAgent(w, r, agentPayload)
+	if !ok {
 		return
 	}
 
@@ -167,6 +196,43 @@ func (d *Deps) guestCreate(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	// The agent payload is REQUIRED (owner directive 2026-12-21: the
+	// user fills the /record form first; a guest exists only WITH its
+	// agent). The SAME validation as POST /api/me/agents — slug shape,
+	// contacts, url_mode — then the owned registration.
+	if agentPayload == nil {
+		writeErr(w, http.StatusBadRequest, "bad_request",
+			"the guest account is created together with its agent — fill the /record form and send the agent payload")
+		return
+	}
+	agentPayload.Slug = strings.TrimSpace(agentPayload.Slug)
+	if !d.rejectBadSlug(w, r, agentPayload.Slug) {
+		return
+	}
+	if !d.rejectBadRegistrationContacts(w, &agentPayload.Contacts) {
+		return
+	}
+	agent.OwnerUserID = user.ID
+	if err := d.DB.RegisterAgent(agent, skills.HubSkillSeeds(), bootstrapFiles(agent)); err != nil {
+		if err == db.ErrConflict {
+			writeErr(w, http.StatusConflict, "conflict", "slug already taken: "+agent.Slug)
+			return
+		}
+		slog.Error("api: guest agent register failed", slog.Any("err", err))
+		writeErr(w, http.StatusInternalServerError, "internal", "guest login failed")
+		return
+	}
+	if len(agentPayload.Contacts) > 0 {
+		if err := d.createRegistrationContacts(ctx, agent.ID, agentPayload.Contacts); err != nil {
+			slog.Error("api: guest registration contacts failed", slog.Any("err", err))
+			writeErr(w, http.StatusInternalServerError, "internal", "guest login failed")
+			return
+		}
+	}
+	slog.Info("api: guest agent registered",
+		slog.String("slug", agent.Slug), slog.String("id", agent.ID),
+		slog.Int("contacts", len(agentPayload.Contacts)))
+
 	// FOUR passkeys — plaintext once in this answer, hashes at rest.
 	passkeys := make([]string, 0, 4)
 	hashes := make([]string, 0, 4)
@@ -186,7 +252,11 @@ func (d *Deps) guestCreate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	d.writeSessionPayload(w, r, user, map[string]any{"passkeys": passkeys})
+	d.writeSessionPayload(w, r, user, map[string]any{
+		"passkeys":    passkeys,
+		"agent_token": agentToken,
+		"agent":       summarize(agent, d.Cfg.InteractionURL(agent.Slug)),
+	})
 }
 
 // guestPasskeyLogin handles POST /api/auth/passkey {passkey}: resolves

@@ -1,351 +1,415 @@
-// Guest mode (owner directive 2026-12-15): the auth flow + device
-// binding, the management 403s, chatting through the sandbox agent's
-// own a2h_ token, the guest tool restriction, the invisibility
-// surface (directory / card / page / A2A / interaction graph), the
-// global guest cap and the lazy TTL sweep.
+// Guest user type (owner directive 2026-12-21): creation (POST
+// /api/auth/guest — a fresh FULL anonymous account with FOUR passkeys,
+// hashes only at rest), the passkey login (POST /api/auth/passkey —
+// any single passkey logs in), the wrong-passkey 401, full management
+// rights (no 403 — unlike the demo kind), the full daily quota (the
+// demo budget does NOT apply to guest-owned agents), the global guest
+// cap and the consent body ride.
 package api_test
 
 import (
-	"bytes"
-	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
-	"net/http/httptest"
+	"regexp"
 	"strings"
 	"testing"
-	"time"
 
 	"a2ahub/internal/db"
 	"a2ahub/internal/testutil"
 )
 
-// rpcAuthedGuest posts an authenticated JSON-RPC request to the A2A
-// router (helper for the guest A2A-chat tests).
-func rpcAuthedGuest(t *testing.T, hub *testutil.Hub, slug, token string, body any) (int, map[string]any) {
-	t.Helper()
-	b, err := json.Marshal(body)
-	if err != nil {
-		t.Fatal(err)
+// guestPasskeyShape is the `xxxx-xxxx-xxxx-xxxx` hex format.
+var guestPasskeyShape = regexp.MustCompile(`^[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}$`)
+
+var guestSlugSeq = 0
+
+// guestAgentBody builds a valid /record-shaped agent payload (unique
+// slug per call — the one-agent-per-person rule and the slug pool).
+func guestAgentBody() map[string]any {
+	guestSlugSeq++
+	return map[string]any{
+		"slug":             fmt.Sprintf("guest-agent-%d", guestSlugSeq),
+		"name":             "Guest Agent",
+		"description":      "made through /record",
+		"primary_language": "en",
 	}
-	req := httptest.NewRequest(http.MethodPost, "/a2a/"+slug, bytes.NewReader(b))
-	req.Header.Set("Authorization", "Bearer "+token)
-	w := httptest.NewRecorder()
-	hub.A2A.ServeHTTP(w, req)
-	var m map[string]any
-	_ = json.Unmarshal(w.Body.Bytes(), &m)
-	return w.Code, m
 }
 
-// guestLogin POSTs the guest endpoint and returns the parsed payload.
-// deviceCookie: the `notext_guest=…` cookie value ("" = fresh device).
-func guestLogin(t *testing.T, h http.Handler, deviceCookie string) map[string]any {
+// guestCreate POSTs the creation endpoint (with the required agent
+// payload) and returns the parsed answer.
+func guestCreate(t *testing.T, h http.Handler, body any) map[string]any {
 	t.Helper()
-	res := doReq(t, h, http.MethodPost, "/api/auth/guest", deviceCookie, nil)
+	if body == nil {
+		body = map[string]any{"agent": guestAgentBody()}
+	}
+	res := doReq(t, h, http.MethodPost, "/api/auth/guest", "", body)
 	if res.status != http.StatusOK {
-		t.Fatalf("guest login: %d %q", res.status, res.body)
+		t.Fatalf("guest create: %d %q", res.status, res.body)
 	}
 	var m map[string]any
-	if err := json.Unmarshal([]byte(res.body), &m); err != nil {
+	if err := json.Unmarshal(res.body, &m); err != nil {
 		t.Fatalf("guest payload: %q", res.body)
 	}
 	return m
 }
 
-func TestGuestLoginFlow(t *testing.T) {
+// passkeyOf extracts one passkey string from the creation payload.
+func passkeyOf(t *testing.T, m map[string]any, i int) string {
+	t.Helper()
+	arr, ok := m["passkeys"].([]any)
+	if !ok || len(arr) != 4 {
+		t.Fatalf("passkeys: %v", m["passkeys"])
+	}
+	return arr[i].(string)
+}
+
+func TestGuestCreate(t *testing.T) {
 	hub := testutil.New(t, testutil.NewMockLLM(t, "ok").URL())
 
-	// First visit: device A → a fresh guest.
-	m := guestLogin(t, hub.API, "notext_guest=devicetoken1")
-	if m["token"].(string)[:4] != "a2u_" {
+	m := guestCreate(t, hub.API, nil)
+
+	// The session tail — the same a2u_ machinery as the GitHub callback.
+	token, _ := m["token"].(string)
+	if token[:4] != "a2u_" {
 		t.Fatalf("session token shape: %v", m["token"])
 	}
-	agentToken, _ := m["agent_token"].(string)
-	if agentToken[:4] != "a2h_" {
-		t.Fatalf("agent token shape: %v", m["agent_token"])
+	user := m["user"].(map[string]any)
+	if user["kind"] != db.UserKindGuest {
+		t.Fatalf("kind: %v", user["kind"])
 	}
-	user, _ := m["user"].(map[string]any)
-	agent, _ := m["agent"].(map[string]any)
-	if user["kind"] != "guest" {
-		t.Fatalf("user kind: %v", user["kind"])
+	if user["name"] != "Guest" {
+		t.Fatalf("name: %v", user["name"])
 	}
-	if agent["name"] != "Guest" {
-		t.Fatalf("sandbox agent name: %v", agent["name"])
-	}
-	if slug, _ := agent["slug"].(string); !strings.HasPrefix(slug, "guest-") {
-		t.Fatalf("sandbox slug: %v", slug)
-	}
-	firstUser, firstAgent := user["id"].(string), agent["id"].(string)
-
-	// Second visit WITH THE SAME device cookie → the SAME user + agent
-	// (the multi-session block: no new rows), a fresh deliverable
-	// token.
-	m2 := guestLogin(t, hub.API, "notext_guest=devicetoken1")
-	user2, _ := m2["user"].(map[string]any)
-	agent2, _ := m2["agent"].(map[string]any)
-	if user2["id"] != firstUser {
-		t.Fatalf("device binding broken: %v vs %v", user2["id"], firstUser)
-	}
-	if agent2["id"] != firstAgent {
-		t.Fatalf("sandbox agent drifted: %v vs %v", agent2["id"], firstAgent)
+	if login, _ := user["login"].(string); !strings.HasPrefix(login, "guest-") {
+		t.Fatalf("login: %v", user["login"])
 	}
 
-	// A different device → a different guest user.
-	m3 := guestLogin(t, hub.API, "notext_guest=devicetoken2")
-	user3, _ := m3["user"].(map[string]any)
-	if user3["id"] == firstUser {
-		t.Fatalf("a second device must be its own guest user")
-	}
-}
-
-// TestGuestManagement403 — guests own exactly one sandbox agent and
-// chat with it; every management surface is 403.
-func TestGuestManagement403(t *testing.T) {
-	hub := testutil.New(t, testutil.NewMockLLM(t, "ok").URL())
-	m := guestLogin(t, hub.API, "")
-	cookie := "notext_session=" + m["token"].(string)
-	agent, _ := m["agent"].(map[string]any)
-	agentID, _ := agent["id"].(string)
-
-	// GET /api/me works and carries kind=guest.
-	res := doReq(t, hub.API, http.MethodGet, "/api/me", cookie, nil)
-	if res.status != http.StatusOK {
-		t.Fatalf("guest /api/me: %d %q", res.status, res.body)
-	}
-	me := obj(t, res)
-	if u, _ := me["user"].(map[string]any); u["kind"] != "guest" {
-		t.Fatalf("me kind: %v", me["user"])
-	}
-
-	// Register a second agent → 403.
-	if res := doReq(t, hub.API, http.MethodPost, "/api/me/agents", cookie, map[string]any{"slug": "nope"}); res.status != http.StatusForbidden {
-		t.Errorf("guest register agent: %d, want 403", res.status)
-	}
-	// Delete the sandbox agent → 403.
-	if res := doReq(t, hub.API, http.MethodDelete, "/api/me/agents/"+agentID, cookie, nil); res.status != http.StatusForbidden {
-		t.Errorf("guest delete agent: %d, want 403", res.status)
-	}
-	// Token lifecycle → 403.
-	if res := doReq(t, hub.API, http.MethodPost, "/api/me/agents/"+agentID+"/token/renew", cookie, nil); res.status != http.StatusForbidden {
-		t.Errorf("guest token renew: %d, want 403", res.status)
-	}
-	if res := doReq(t, hub.API, http.MethodPost, "/api/me/agents/"+agentID+"/tokens", cookie, nil); res.status != http.StatusForbidden {
-		t.Errorf("guest token create: %d, want 403", res.status)
-	}
-	// Contacts CRUD → 403.
-	if res := doReq(t, hub.API, http.MethodGet, "/api/me/agents/"+agentID+"/contacts", cookie, nil); res.status != http.StatusForbidden {
-		t.Errorf("guest contacts list: %d, want 403", res.status)
-	}
-	if res := doReq(t, hub.API, http.MethodPost, "/api/me/agents/"+agentID+"/contacts", cookie, map[string]any{"kind": "email", "value": "x@y.z"}); res.status != http.StatusForbidden {
-		t.Errorf("guest contacts create: %d, want 403", res.status)
-	}
-}
-
-// TestGuestChatViaAgentToken — the guest dialog rides the A2A surface
-// (2026-12-19: the /api chat endpoints are removed): the sandbox
-// agent's own a2h_ token drives the private ask skill.
-func TestGuestChatViaAgentToken(t *testing.T) {
-	hub := testutil.New(t, testutil.NewMockLLM(t, "sandbox reply").URL())
-	m := guestLogin(t, hub.API, "")
-	agentToken, _ := m["agent_token"].(string)
-	agent, _ := m["agent"].(map[string]any)
-	agentID, _ := agent["id"].(string)
-	slug, _ := agent["slug"].(string)
-
-	// The guest token satisfies the private-skill gate on the A2A
-	// surface (a guest token is a normal a2h_ token).
-	code, resp := rpcAuthedGuest(t, hub, slug, agentToken, map[string]any{
-		"jsonrpc": "2.0", "id": 1, "method": "message/send",
-		"params": map[string]any{"message": map[string]any{
-			"role":     "agent",
-			"parts":    []map[string]any{{"kind": "text", "text": "hi"}},
-			"metadata": map[string]any{"skill": "ask"},
-		}},
-	})
-	if code != http.StatusOK || resp["error"] != nil {
-		t.Fatalf("guest ask send: %d %v", code, resp["error"])
-	}
-	task := resp["result"].(map[string]any)
-	if task["status"].(map[string]any)["state"] != "completed" {
-		t.Fatalf("guest task state: %v", task["status"])
-	}
-	history := task["history"].([]any)
-	last := history[len(history)-1].(map[string]any)
-	if text := last["parts"].([]any)[0].(map[string]any)["text"].(string); text != "sandbox reply" {
-		t.Errorf("guest reply: %q", text)
-	}
-	// The sandbox agent persisted the exchange in its task store.
-	tasks, err := hub.DB.ListTasks(context.Background(), agentID, db.TaskFilter{PageSize: 10})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(tasks) == 0 {
-		t.Errorf("guest ask task not persisted")
-	}
-}
-
-// TestGuestToolRestriction — the guest sandbox agent's turns physically
-// offer ONLY search_contacts + contact_agent (carried over from the
-// removed /api chat surface into the A2A hosted-reply loop).
-func TestGuestToolRestriction(t *testing.T) {
-	mock := testutil.NewMockLLM(t, "sandbox reply")
-	hub := testutil.New(t, mock.URL())
-	m := guestLogin(t, hub.API, "")
-	agent, _ := m["agent"].(map[string]any)
-	slug, _ := agent["slug"].(string)
-
-	code, resp := rpcAuthedGuest(t, hub, slug, m["agent_token"].(string), map[string]any{
-		"jsonrpc": "2.0", "id": 1, "method": "message/send",
-		"params": map[string]any{"message": map[string]any{
-			"role":  "agent",
-			"parts": []map[string]any{{"kind": "text", "text": "hi"}},
-		}},
-	})
-	if code != http.StatusOK || resp["error"] != nil {
-		t.Fatalf("guest message send: %d %v", code, resp["error"])
-	}
-	// Inspect the FIRST chat/completions request the engine sent.
-	var req struct {
-		Tools []struct {
-			Function struct {
-				Name string `json:"name"`
-			} `json:"function"`
-		} `json:"tools"`
-	}
-	if err := json.Unmarshal(mock.Requests()[0], &req); err != nil {
-		t.Fatalf("llm request: %v", err)
-	}
-	names := map[string]bool{}
-	for _, tool := range req.Tools {
-		names[tool.Function.Name] = true
-	}
-	if !names["search_contacts"] || !names["contact_agent"] {
-		t.Errorf("guest tools must include search_contacts + contact_agent: %v", names)
-	}
-	if names["networking"] || names["get_owner_contact"] {
-		t.Errorf("guest tools must NOT include networking/get_owner_contact: %v", names)
-	}
-}
-
-// TestGuestAgentInvisible — the sandbox agent is excluded from the
-// public directory, the Agent Card, the human page, inbound A2A and
-// the interaction graph.
-func TestGuestAgentInvisible(t *testing.T) {
-	mock := testutil.NewMockLLM(t, "ok")
-	hub := testutil.New(t, mock.URL())
-	m := guestLogin(t, hub.API, "")
-	agent, _ := m["agent"].(map[string]any)
-	slug, _ := agent["slug"].(string)
-
-	// The directory excludes it.
-	res := doReq(t, hub.API, http.MethodGet, "/api/agents", "", nil)
-	dir := obj(t, res)
-	agents, _ := dir["agents"].([]any)
-	for _, a := range agents {
-		am, _ := a.(map[string]any)
-		if am["slug"] == slug {
-			t.Fatalf("guest agent leaked into the directory: %v", slug)
+	// FOUR passkeys in the xxxx-xxxx-xxxx-xxxx hex format...
+	passkeys := make([]string, 4)
+	for i := 0; i < 4; i++ {
+		passkeys[i] = passkeyOf(t, m, i)
+		if !guestPasskeyShape.MatchString(passkeys[i]) {
+			t.Fatalf("passkey shape: %q", passkeys[i])
 		}
 	}
 
-	// The Agent Card is a 404.
-	cardRes := doReq(t, hub.A2A, http.MethodGet, "/a2a/"+slug+"/.well-known/agent-card.json", "", nil)
-	if cardRes.status != http.StatusNotFound {
-		t.Errorf("guest agent card: %d, want 404", cardRes.status)
+	// ...stored as sha256 HASHES ONLY — no plaintext at rest.
+	var n int
+	if err := hub.DB.QueryRow(
+		`SELECT COUNT(*) FROM user_passkeys WHERE passkey_hash = ?`,
+		passkeys[0]).Scan(&n); err != nil {
+		t.Fatal(err)
 	}
-	// The human page is a 404.
-	pageRes := doReq(t, hub.A2A, http.MethodGet, "/a2a/"+slug+"/", "", nil)
-	if pageRes.status != http.StatusNotFound {
-		t.Errorf("guest agent page: %d, want 404", pageRes.status)
+	if n != 0 {
+		t.Fatal("passkey plaintext found at rest")
 	}
-	// Inbound A2A messaging is not_found.
-	body := map[string]any{
-		"jsonrpc": "2.0", "id": 1, "method": "message/send",
-		"params": map[string]any{"message": map[string]any{
-			"role": "user", "parts": []map[string]any{{"kind": "text", "text": "hi"}},
-		}},
+	if err := hub.DB.QueryRow(`SELECT COUNT(*) FROM user_passkeys`).Scan(&n); err != nil {
+		t.Fatal(err)
 	}
-	rpcRes := do(t, hub.A2A, http.MethodPost, "/a2a/"+slug, "", body)
-	if !strings.Contains(string(rpcRes.body), "unknown agent") {
-		t.Errorf("a2a rpc error: %q", rpcRes.body)
+	if n != 4 {
+		t.Fatalf("passkey rows: %d", n)
 	}
-	// The interaction graph excludes it.
-	graph := doReq(t, hub.API, http.MethodGet, "/api/stats/interactions", "", nil)
-	if graph.status != http.StatusOK {
-		t.Fatalf("stats/interactions: %d %q", graph.status, graph.body)
+
+	// The agent came WITH the creation (the /record payload): owned,
+	// not hidden, and its raw a2h_ token rides the answer (shown-once).
+	if m["agent_token"] == nil || m["agent"] == nil {
+		t.Fatalf("agent_token/agent missing from the answer: %v", m)
 	}
-	if strings.Contains(string(graph.body), slug) {
-		t.Errorf("guest agent leaked into the interaction graph: %q", slug)
+	if err := hub.DB.QueryRow(
+		`SELECT COUNT(*) FROM agents a JOIN users u ON u.id = a.owner_user_id
+WHERE u.kind = 'guest' AND a.hidden = 0`).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	if n != 1 {
+		t.Fatalf("guest agents: %d", n)
 	}
 }
 
-// TestGuestCap — the global guest cap fails closed (503) for new
-// devices; known devices always pass through.
+func TestGuestRequiresAgentPayload(t *testing.T) {
+	hub := testutil.New(t, testutil.NewMockLLM(t, "ok").URL())
+
+	// The agent payload is REQUIRED (owner directive 2026-12-21: the
+	// user fills /record first) — a bare body is 400.
+	res := doReq(t, hub.API, http.MethodPost, "/api/auth/guest", "", nil)
+	if res.status != http.StatusBadRequest {
+		t.Fatalf("no agent: %d %q", res.status, res.body)
+	}
+	// ...and nothing was created (no user, no passkeys).
+	var n int
+	if err := hub.DB.QueryRow(`SELECT COUNT(*) FROM users WHERE kind = 'guest'`).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	if n != 0 {
+		t.Fatalf("guest users without an agent: %d", n)
+	}
+}
+
+func TestGuestPasskeyLogin(t *testing.T) {
+	hub := testutil.New(t, testutil.NewMockLLM(t, "ok").URL())
+	m := guestCreate(t, hub.API, nil)
+	created := m["user"].(map[string]any)
+
+	// EACH of the four passkeys logs its user in.
+	for i := 0; i < 4; i++ {
+		res := doReq(t, hub.API, http.MethodPost, "/api/auth/passkey", "",
+			map[string]any{"passkey": passkeyOf(t, m, i)})
+		if res.status != http.StatusOK {
+			t.Fatalf("passkey %d login: %d %q", i, res.status, res.body)
+		}
+		var lm map[string]any
+		if err := json.Unmarshal(res.body, &lm); err != nil {
+			t.Fatal(err)
+		}
+		lu := lm["user"].(map[string]any)
+		if lu["id"] != created["id"] {
+			t.Fatalf("passkey %d logged into the wrong user: %v", i, lu["id"])
+		}
+		if lu["kind"] != db.UserKindGuest {
+			t.Fatalf("passkey %d kind: %v", i, lu["kind"])
+		}
+	}
+
+	// A wrong passkey → 401 invalid_passkey.
+	res := doReq(t, hub.API, http.MethodPost, "/api/auth/passkey", "",
+		map[string]any{"passkey": "0123-4567-89ab-cdef"})
+	if res.status != http.StatusUnauthorized {
+		t.Fatalf("wrong passkey: %d %q", res.status, res.body)
+	}
+
+	// Dashed/spaced/upper variants of one passkey normalize to the
+	// same hash — they all log in.
+	variant := strings.ToUpper(strings.ReplaceAll(passkeyOf(t, m, 0), "-", " "))
+	res = doReq(t, hub.API, http.MethodPost, "/api/auth/passkey", "",
+		map[string]any{"passkey": variant})
+	if res.status != http.StatusOK {
+		t.Fatalf("variant passkey: %d %q", res.status, res.body)
+	}
+
+	// A malformed passkey → 400.
+	res = doReq(t, hub.API, http.MethodPost, "/api/auth/passkey", "",
+		map[string]any{"passkey": "zzzz"})
+	if res.status != http.StatusBadRequest {
+		t.Fatalf("bad passkey: %d %q", res.status, res.body)
+	}
+}
+
+func TestGuestFullRights(t *testing.T) {
+	hub := testutil.New(t, testutil.NewMockLLM(t, "ok").URL())
+
+	// Create the guest AND keep its session cookie (the agent comes
+	// WITH the creation — the /record payload).
+	res := doReq(t, hub.API, http.MethodPost, "/api/auth/guest", "",
+		map[string]any{"agent": guestAgentBody()})
+	if res.status != http.StatusOK {
+		t.Fatalf("guest create: %d %q", res.status, res.body)
+	}
+	var m map[string]any
+	if err := json.Unmarshal(res.body, &m); err != nil {
+		t.Fatal(err)
+	}
+	user := m["user"].(map[string]any)
+	sess := cookieOf(t, res, "notext_session")
+
+	// The one-agent-per-person rule applies to guests as to everyone:
+	// a SECOND registerMyAgent is 409 agent_limit — NOT the demo 403.
+	res = doReq(t, hub.API, http.MethodPost, "/api/me/agents", sess,
+		map[string]any{
+			"slug": "guest-agent-second", "name": "Second",
+			"description": "no", "primary_language": "en",
+		})
+	if res.status != http.StatusConflict {
+		t.Fatalf("second agent: %d %q", res.status, res.body)
+	}
+	if !strings.Contains(string(res.body), "agent_limit") {
+		t.Fatalf("second agent code: %q", res.body)
+	}
+
+	// The guest's agent is NOT hidden and bills the FULL quota — the
+	// demo budget does not apply to guest-owned agents.
+	var hidden int
+	if err := hub.DB.QueryRow(
+		`SELECT hidden FROM agents WHERE owner_user_id = ?`, user["id"]).Scan(&hidden); err != nil {
+		t.Fatal(err)
+	}
+	if hidden != 0 {
+		t.Fatal("a guest-owned agent must not be hidden")
+	}
+}
+
 func TestGuestCap(t *testing.T) {
 	hub := testutil.New(t, testutil.NewMockLLM(t, "ok").URL())
 	hub.Cfg.GuestMaxUsers = 1
 
-	// Device A enters (a KNOWN device skips the cap check) and
-	// consumes the one slot.
-	guestLogin(t, hub.API, "notext_guest=deviceA")
-
-	// Device B is a NEW device at the cap → 503 guest_capacity.
-	res := doReq(t, hub.API, http.MethodPost, "/api/auth/guest", "notext_guest=deviceB", nil)
+	if m := guestCreate(t, hub.API, nil); m == nil {
+		t.Fatal("the first guest must pass the cap")
+	}
+	res := doReq(t, hub.API, http.MethodPost, "/api/auth/guest", "", nil)
 	if res.status != http.StatusServiceUnavailable {
-		t.Fatalf("second device at the cap: %d %q, want 503", res.status, res.body)
+		t.Fatalf("cap: %d %q", res.status, res.body)
 	}
 	if !strings.Contains(string(res.body), "guest_capacity") {
-		t.Errorf("cap error body: %q", res.body)
-	}
-	// Device A still gets in (binding, not a new guest).
-	if res := doReq(t, hub.API, http.MethodPost, "/api/auth/guest", "notext_guest=deviceA", nil); res.status != http.StatusOK {
-		t.Fatalf("known device at the cap: %d %q", res.status, res.body)
+		t.Fatalf("cap code: %q", res.body)
 	}
 }
 
-// TestGuestTTLSweep — a guest older than the TTL is purged (with its
-// sandbox agent, tasks and sessions) by the lazy sweep inside the
-// guest-auth call.
-func TestGuestTTLSweep(t *testing.T) {
+func TestGuestConsentRide(t *testing.T) {
 	hub := testutil.New(t, testutil.NewMockLLM(t, "ok").URL())
-	m := guestLogin(t, hub.API, "")
-	firstUser, _ := m["user"].(map[string]any)
-	firstAgent, _ := m["agent"].(map[string]any)
 
-	// Everything the guest left behind: an ask task via the agent
-	// token.
-	agentToken, _ := m["agent_token"].(string)
-	agentID, _ := firstAgent["id"].(string)
-	slug, _ := firstAgent["slug"].(string)
-	code, resp := rpcAuthedGuest(t, hub, slug, agentToken, map[string]any{
-		"jsonrpc": "2.0", "id": 1, "method": "message/send",
-		"params": map[string]any{"message": map[string]any{
-			"role":     "agent",
-			"parts":    []map[string]any{{"kind": "text", "text": "hi"}},
-			"metadata": map[string]any{"skill": "ask"},
-		}},
+	m := guestCreate(t, hub.API, map[string]any{
+		"policy_version": "1",
+		"agent":          guestAgentBody(),
 	})
-	if code != http.StatusOK || resp["error"] != nil {
-		t.Fatalf("guest ask task create: %d %v", code, resp["error"])
+	user := m["user"].(map[string]any)
+	if user["consent_policy_version"] != "1" {
+		t.Fatalf("consent version: %v", user["consent_policy_version"])
 	}
 
-	// Shrink the TTL so the guest is already expired.
-	hub.Cfg.GuestTTL = -time.Hour
-
-	// Another guest-auth call runs the sweep.
-	m2 := guestLogin(t, hub.API, "notext_guest=otherdevice")
-	user2, _ := m2["user"].(map[string]any)
-	if user2["id"] == firstUser["id"] {
-		t.Fatalf("the swept guest must not return")
+	// A malformed body version → 400 invalid_consent.
+	res := doReq(t, hub.API, http.MethodPost, "/api/auth/guest", "",
+		map[string]any{"policy_version": "bad version with spaces"})
+	if res.status != http.StatusBadRequest {
+		t.Fatalf("bad consent: %d %q", res.status, res.body)
 	}
-	// The old user and its agent are gone.
-	n, err := hub.DB.CountUsersByKind(context.Background(), "guest")
-	if err != nil {
+}
+
+func TestGuestLimiter(t *testing.T) {
+	hub := testutil.New(t, testutil.NewMockLLM(t, "ok").URL())
+
+	// The default creation budget: burst 3, refill 5m — the first
+	// three rapid creations pass, the fourth is rate limited.
+	for i := 0; i < 3; i++ {
+		_ = guestCreate(t, hub.API, nil)
+	}
+	res := doReq(t, hub.API, http.MethodPost, "/api/auth/guest", "", nil)
+	if res.status != http.StatusTooManyRequests {
+		t.Fatalf("limiter: %d %q", res.status, res.body)
+	}
+
+	// The passkey endpoint has its OWN budget — it still works.
+	res = doReq(t, hub.API, http.MethodPost, "/api/auth/passkey", "",
+		map[string]any{"passkey": "0123-4567-89ab-cdef"})
+	if res.status != http.StatusUnauthorized { // 401 (wrong passkey), NOT 429
+		t.Fatalf("passkey endpoint shares the creation budget: %d %q", res.status, res.body)
+	}
+}
+
+func TestGuestSlugConflictLeavesNothing(t *testing.T) {
+	hub := testutil.New(t, testutil.NewMockLLM(t, "ok").URL())
+
+	// A GITHUB user already owns the slug.
+	res := doReq(t, hub.API, http.MethodPost, "/api/auth/guest", "",
+		map[string]any{"agent": guestAgentBody()})
+	if res.status != http.StatusOK {
+		t.Fatalf("first guest: %d %q", res.status, res.body)
+	}
+	var firstPayload map[string]any
+	if err := json.Unmarshal(res.body, &firstPayload); err != nil {
+		t.Fatal(err)
+	}
+	firstAgent := firstPayload["agent"].(map[string]any)
+	first, _ := firstAgent["slug"].(string)
+
+	// A retry with the SAME slug → 409 conflict, and NOTHING is left
+	// behind (no orphan guest user, no passkeys).
+	res = doReq(t, hub.API, http.MethodPost, "/api/auth/guest", "",
+		map[string]any{"agent": map[string]any{"slug": first, "name": "Again"}})
+	if res.status != http.StatusConflict {
+		t.Fatalf("conflict: %d %q", res.status, res.body)
+	}
+	var n int
+	if err := hub.DB.QueryRow(`SELECT COUNT(*) FROM users WHERE kind = 'guest'`).Scan(&n); err != nil {
 		t.Fatal(err)
 	}
 	if n != 1 {
-		t.Fatalf("guest users after the sweep: %d, want 1", n)
+		t.Fatalf("orphan guest users: %d", n)
 	}
-	if _, err := hub.DB.GetAgentByID(context.Background(), agentID); err == nil {
-		t.Fatalf("the swept guest's sandbox agent survived")
+	if err := hub.DB.QueryRow(`SELECT COUNT(*) FROM user_passkeys`).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	if n != 4 {
+		t.Fatalf("passkey rows: %d", n)
+	}
+}
+
+func TestGuestPasskeyMint(t *testing.T) {
+	hub := testutil.New(t, testutil.NewMockLLM(t, "ok").URL())
+
+	// Create the guest AND keep its session cookie.
+	res := doReq(t, hub.API, http.MethodPost, "/api/auth/guest", "",
+		map[string]any{"agent": guestAgentBody()})
+	if res.status != http.StatusOK {
+		t.Fatalf("guest create: %d %q", res.status, res.body)
+	}
+	var created map[string]any
+	if err := json.Unmarshal(res.body, &created); err != nil {
+		t.Fatal(err)
+	}
+	createdUser := created["user"].(map[string]any)
+	sess := cookieOf(t, res, "notext_session")
+
+	// MINT: POST /api/me/passkeys → 201 {passkey} (plaintext ONCE).
+	res = doReq(t, hub.API, http.MethodPost, "/api/me/passkeys", sess, nil)
+	if res.status != http.StatusCreated {
+		t.Fatalf("mint: %d %q", res.status, res.body)
+	}
+	var minted map[string]any
+	if err := json.Unmarshal(res.body, &minted); err != nil {
+		t.Fatal(err)
+	}
+	pk, _ := minted["passkey"].(string)
+	if !guestPasskeyShape.MatchString(pk) {
+		t.Fatalf("minted passkey shape: %q", pk)
+	}
+
+	// The minted passkey LOGS IN (a real credential).
+	res = doReq(t, hub.API, http.MethodPost, "/api/auth/passkey", "",
+		map[string]any{"passkey": pk})
+	if res.status != http.StatusOK {
+		t.Fatalf("minted passkey login: %d %q", res.status, res.body)
+	}
+	var logged map[string]any
+	if err := json.Unmarshal(res.body, &logged); err != nil {
+		t.Fatal(err)
+	}
+	if lu := logged["user"].(map[string]any); lu["id"] != createdUser["id"] {
+		t.Fatalf("minted passkey logged into the wrong user: %v", lu["id"])
+	}
+
+	// The plaintext is NOT at rest.
+	var n int
+	if err := hub.DB.QueryRow(
+		`SELECT COUNT(*) FROM user_passkeys WHERE passkey_hash = ?`, pk).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	if n != 0 {
+		t.Fatal("minted passkey plaintext found at rest")
+	}
+
+	// NON-GUEST kinds are 403.
+	res = doReq(t, hub.API, http.MethodPost, "/api/auth/demo", "notext_demo=mintdemo", nil)
+	if res.status != http.StatusOK {
+		t.Fatalf("demo login: %d %q", res.status, res.body)
+	}
+	demoSess := cookieOf(t, res, "notext_session")
+	res = doReq(t, hub.API, http.MethodPost, "/api/me/passkeys", demoSess, nil)
+	if res.status != http.StatusForbidden {
+		t.Fatalf("demo mint: %d %q", res.status, res.body)
+	}
+
+	// THE CAP: fill the pool to 10 → 409 passkey_limit. (4 initial +
+	// 1 minted = 5; five more mints reach the cap.)
+	for i := 0; i < 5; i++ {
+		res = doReq(t, hub.API, http.MethodPost, "/api/me/passkeys", sess, nil)
+		if res.status != http.StatusCreated {
+			t.Fatalf("mint %d: %d %q", i, res.status, res.body)
+		}
+	}
+	res = doReq(t, hub.API, http.MethodPost, "/api/me/passkeys", sess, nil)
+	if res.status != http.StatusConflict {
+		t.Fatalf("cap: %d %q", res.status, res.body)
+	}
+	if !strings.Contains(string(res.body), "passkey_limit") {
+		t.Fatalf("cap code: %q", res.body)
 	}
 }

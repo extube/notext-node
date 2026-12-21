@@ -12,7 +12,7 @@ import (
 // TestQuotaGate — the per-AGENT daily budget (owner directive
 // 2026-12-15, was per-user per 2026-12-08): pre-check over/under the
 // cost budget, the meter sink accumulating onto the agent's day row,
-// the midnight-UTC renewal, and the lower guest budget.
+// the midnight-UTC renewal, and the lower demo budget.
 func TestQuotaGate(t *testing.T) {
 	d, err := db.Open(t.TempDir() + "/quota.db")
 	if err != nil {
@@ -25,8 +25,8 @@ func TestQuotaGate(t *testing.T) {
 	ctx := context.Background()
 
 	// 8.4 ₽/1M input, 36 ₽/1M output, the daily budget 4 ₽
-	// (= 4e9 nano-₽); the guest budget 20% (0.8 ₽).
-	q := &chat.Quota{DB: d, DailyNano: 4_000_000_000, GuestDailyNano: 800_000_000,
+	// (= 4e9 nano-₽); the demo budget 20% (0.8 ₽).
+	q := &chat.Quota{DB: d, DailyNano: 4_000_000_000, DemoDailyNano: 800_000_000,
 		PriceInputNano: 8400, PriceOutputNano: 36000}
 
 	// Meter a typical turn: 30k prompt + 1k completion.
@@ -91,21 +91,21 @@ func TestQuotaGate(t *testing.T) {
 		t.Fatal("agent-2 has no usage — must be allowed")
 	}
 
-	// GUEST budget: the same meter rows are priced against the lower
-	// (20%) budget — a guest agent crosses it far sooner. agent-3 gets
+	// DEMO budget: the same meter rows are priced against the lower
+	// (20%) budget — a demo agent crosses it far sooner. agent-3 gets
 	// 0.288 ₽ of the same turn shape and is already close to 0.8 ₽;
 	// one more push crosses it.
-	blocked, sinkGuest := q.Gate(ctx, "agent-3", true)
-	if blocked || sinkGuest == nil {
-		t.Fatal("a fresh guest agent is under its 0.8 ₽ budget")
+	blocked, sinkDemo := q.Gate(ctx, "agent-3", true)
+	if blocked || sinkDemo == nil {
+		t.Fatal("a fresh demo agent is under its 0.8 ₽ budget")
 	}
-	sinkGuest(30_000, 1_000) // 0.288 ₽
+	sinkDemo(30_000, 1_000) // 0.288 ₽
 	if err := d.AddAgentUsage(ctx, "agent-3", 100_000, 2_000); err != nil {
 		t.Fatal(err)
 	}
 	blocked, _ = q.Gate(ctx, "agent-3", true)
 	if !blocked {
-		t.Fatal("the guest agent crossed its 20% budget — must be blocked")
+		t.Fatal("the demo agent crossed its 20% budget — must be blocked")
 	}
 	// The SAME spend is fine for a normal agent on a fresh id.
 	blocked, _ = q.Gate(ctx, "agent-4", false)
@@ -125,8 +125,8 @@ func TestQuotaGate(t *testing.T) {
 	if blocked || sink4 != nil {
 		t.Fatal("a disabled quota gates nothing for a normal agent")
 	}
-	// ...but a configured quota with a ZERO guest budget blocks every
-	// guest from chatting (owner decision: 0 on both = guests can't
+	// ...but a configured quota with a ZERO demo budget blocks every
+	// demo from chatting (owner decision: 0 on both = demos can't
 	// chat) while normal agents stay unmetered.
 	offDB := &chat.Quota{DB: d}
 	blocked, _ = offDB.Gate(ctx, "agent-1", false)
@@ -135,6 +135,6 @@ func TestQuotaGate(t *testing.T) {
 	}
 	blocked, sink5 := offDB.Gate(ctx, "agent-1", true)
 	if !blocked || sink5 != nil {
-		t.Fatal("a guest with a zero guest budget is blocked")
+		t.Fatal("a demo with a zero demo budget is blocked")
 	}
 }

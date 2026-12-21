@@ -214,24 +214,24 @@ func TestExportMe(t *testing.T) {
 	_ = hub2 // (a second hub has its own DB; the isolation is proven by
 	// the per-user export above — only owned agents are listed)
 
-	// Guest deletion: a guest account is deleted outright.
+	// Demo deletion: a demo account is deleted outright.
 	hubG := testutil.New(t, testutil.NewMockLLM(t, "ok").URL())
-	res = doReq(t, hubG.API, http.MethodPost, "/api/auth/guest", "notext_guest=delguest", map[string]any{"policy_version": "1"})
+	res = doReq(t, hubG.API, http.MethodPost, "/api/auth/demo", "notext_demo=deldemo", map[string]any{"policy_version": "1"})
 	if res.status != http.StatusOK {
-		t.Fatalf("guest: %d %q", res.status, res.body)
+		t.Fatalf("demo: %d %q", res.status, res.body)
 	}
 	gm := obj(t, res)
 	gToken, _ := gm["token"].(string)
 	res = do(t, hubG.API, http.MethodDelete, "/api/me", gToken, map[string]any{"confirm": "delete-account"})
 	if res.status != http.StatusNoContent {
-		t.Fatalf("guest delete: %d %q", res.status, res.body)
+		t.Fatalf("demo delete: %d %q", res.status, res.body)
 	}
 	var n int
-	if err := hubG.DB.QueryRow("SELECT COUNT(*) FROM users WHERE kind='guest'").Scan(&n); err != nil {
+	if err := hubG.DB.QueryRow("SELECT COUNT(*) FROM users WHERE kind='demo'").Scan(&n); err != nil {
 		t.Fatal(err)
 	}
 	if n != 0 {
-		t.Fatalf("guest users survived: %d", n)
+		t.Fatalf("demo users survived: %d", n)
 	}
 }
 

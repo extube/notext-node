@@ -171,10 +171,11 @@ func rpcBearerToken(r *http.Request) string {
 	return strings.TrimSpace(h[len(prefix):])
 }
 
-// messageSend implements message/send: task row, inbound message,
-// dispatch to backend proxy / hub LLM / hub skill. r carries the
-// Authorization header — the private ask skill is a2h_-gated here
-// (HTTP 401/403 before any processing).
+// messageSend implements message/send: task row, STATELESS dispatch
+// (caller-supplied history → no message content is persisted) or the
+// legacy stored-context dispatch, to backend proxy / hub LLM / hub
+// skill. r carries the Authorization header — the private ask skill is
+// a2h_-gated here (HTTP 401/403 before any processing).
 func (d *Deps) messageSend(ctx context.Context, agent *db.Agent, req Request, r *http.Request) (*Task, *Error) {
 	var params sendParams
 	if err := json.Unmarshal(req.Params, &params); err != nil {
@@ -219,6 +220,13 @@ func (d *Deps) messageSend(ctx context.Context, agent *db.Agent, req Request, r 
 	if task.ContextID == "" {
 		task.ContextID = db.NewUUID()
 	}
+	// Stateless turns: the caller sent its own history (metadata.history)
+	// or the request is the ask skill — an INDEPENDENT request, never a
+	// stored dialogue. No message content is persisted either way.
+	hist, stateless := clientHistory(msg.Metadata)
+	if skill == skills.SkillAsk {
+		stateless = true
+	}
 	if err := d.DB.CreateTask(ctx, task); err != nil {
 		slog.Error("a2a: create task failed", slog.Any("err", err))
 		return nil, &Error{Code: codeInternalError, Message: "task persistence failed"}
@@ -226,11 +234,15 @@ func (d *Deps) messageSend(ctx context.Context, agent *db.Agent, req Request, r 
 	if err := d.DB.UpdateTaskState(ctx, task.ID, stateWorking, ""); err != nil {
 		slog.Error("a2a: task state update failed", slog.Any("err", err))
 	}
-	if err := d.DB.AppendTaskMessage(ctx, &db.TaskMessage{
-		TaskID: task.ID, Role: "user",
-		Parts: db.JSONMarshal(msgPartsForStorage(msg.Parts)),
-	}); err != nil {
-		slog.Error("a2a: append task message failed", slog.Any("err", err))
+	if !stateless {
+		// Legacy stored-context turn: the inbound message is persisted
+		// so the receiver's context accumulates (agent relays).
+		if err := d.DB.AppendTaskMessage(ctx, &db.TaskMessage{
+			TaskID: task.ID, Role: "user",
+			Parts: db.JSONMarshal(msgPartsForStorage(msg.Parts)),
+		}); err != nil {
+			slog.Error("a2a: append task message failed", slog.Any("err", err))
+		}
 	}
 
 	var result *Task
@@ -241,7 +253,7 @@ func (d *Deps) messageSend(ctx context.Context, agent *db.Agent, req Request, r 
 	case agent.BackendURL != "":
 		result, rpcErr = d.proxyToBackend(ctx, agent, task, req)
 	default:
-		result, rpcErr = d.hostedReply(ctx, agent, task)
+		result, rpcErr = d.hostedReply(ctx, agent, task, msg, stateless, hist)
 	}
 	if rpcErr != nil {
 		_ = d.DB.UpdateTaskState(ctx, task.ID, stateFailed, rpcErr.Message)
@@ -391,7 +403,7 @@ func (d *Deps) llmOneShot(ctx context.Context, agent *db.Agent, task *db.Task, i
 		return "", &Error{Code: codeInternalError, Message: "prompt assembly failed"}
 	}
 	quota := chat.Quota{DB: d.DB, DailyNano: d.Cfg.QuotaDailyNano,
-		GuestDailyNano: d.Cfg.GuestQuotaDailyNano,
+		DemoDailyNano: d.Cfg.DemoQuotaDailyNano,
 		PriceInputNano: d.Cfg.PriceInputNano, PriceOutputNano: d.Cfg.PriceOutputNano}
 	blocked, usageSink := quota.Gate(ctx, agent.ID, agent.Hidden)
 	if blocked {
@@ -446,6 +458,11 @@ agents, scores or contacts; only real tool results.`
 // full engine loop whose tools reach OTHER agents via their public
 // skills (search_contacts locally; about / get_bonds / get_contacts
 // over A2A). Auth was already enforced in messageSend (401/403).
+//
+// The ask skill is an INDEPENDENT request, never a stored dialogue: the
+// engine context comes from the caller's metadata.history (when sent)
+// plus the question, and NO message content is persisted — the task
+// stores state only, the reply rides the response history.
 func (d *Deps) runAsk(ctx context.Context, agent *db.Agent, task *db.Task, msg Message) (*Task, *Error) {
 	question := strings.TrimSpace(msg.Text())
 	if question == "" {
@@ -461,34 +478,52 @@ func (d *Deps) runAsk(ctx context.Context, agent *db.Agent, task *db.Task, msg M
 	if question == "" {
 		question = "Seek new community or people relevant to this agent's profile."
 	}
-	if rpcErr := d.runAskLoop(ctx, agent, task, question, nil); rpcErr != nil {
+	hist, _ := clientHistory(msg.Metadata)
+	reply, rpcErr := d.runAskLoop(ctx, agent, task, question, true, hist, nil)
+	if rpcErr != nil {
 		return nil, rpcErr
 	}
-	return d.buildTaskResult(ctx, agent, task, stateCompleted)
+	result, bErr := d.buildTaskResult(ctx, agent, task, stateCompleted)
+	if bErr != nil {
+		return nil, bErr
+	}
+	result.History = turnHistory(question, reply, "")
+	return result, nil
 }
 
 // runAskLoop runs the ask engine loop (shared by the sync message/send
-// and the message/stream transport). The reply is persisted inside;
-// h, when non-nil, receives the streaming events.
-func (d *Deps) runAskLoop(ctx context.Context, agent *db.Agent, task *db.Task, question string, h *chat.StreamHandler) *Error {
+// and the message/stream transport). stateless turns persist NO
+// message content — the reply is returned to the caller (the response
+// history carries [user question, agent reply]); legacy turns keep the
+// stored-context behavior (the reply is persisted). h, when non-nil,
+// receives the streaming events. Returns the reply text.
+func (d *Deps) runAskLoop(ctx context.Context, agent *db.Agent, task *db.Task, question string, stateless bool, clientHist []llm.Message, h *chat.StreamHandler) (string, *Error) {
 	system, err := d.Persona.Assemble(ctx, agent, "")
 	if err != nil {
-		return &Error{Code: codeInternalError, Message: "prompt assembly failed"}
+		return "", &Error{Code: codeInternalError, Message: "prompt assembly failed"}
 	}
 	system += "\n\n" + askSystemInstructions
 
-	stored, err := d.DB.ListContextTaskMessages(ctx, agent.ID, task.ContextID)
-	if err != nil {
-		return &Error{Code: codeInternalError, Message: "history load failed"}
-	}
-	history := historyFromTaskMessages(stored)
-	// The inbound message is already persisted as the task's user
-	// message; append the extracted question ONLY when the stored user
-	// text is empty (a data-part invocation carries the question in
-	// args, which historyFromTaskMessages does not surface).
-	if len(history) == 0 || history[len(history)-1].Role != "user" ||
-		strings.TrimSpace(history[len(history)-1].Content) == "" {
-		history = append(history, llm.Message{Role: "user", Content: question})
+	var history []llm.Message
+	if stateless {
+		// The caller's history (may be empty) + the question; nothing
+		// is read from the task store.
+		history = append(history, clientHist...)
+		history = appendUserTurn(history, question)
+	} else {
+		stored, err := d.DB.ListContextTaskMessages(ctx, agent.ID, task.ContextID)
+		if err != nil {
+			return "", &Error{Code: codeInternalError, Message: "history load failed"}
+		}
+		history = historyFromTaskMessages(stored)
+		// The inbound message is already persisted as the task's user
+		// message; append the extracted question ONLY when the stored user
+		// text is empty (a data-part invocation carries the question in
+		// args, which historyFromTaskMessages does not surface).
+		if len(history) == 0 || history[len(history)-1].Role != "user" ||
+			strings.TrimSpace(history[len(history)-1].Content) == "" {
+			history = append(history, llm.Message{Role: "user", Content: question})
+		}
 	}
 
 	// The ask loop may reach other agents (about/get_bonds/get_contacts
@@ -497,11 +532,11 @@ func (d *Deps) runAskLoop(ctx context.Context, agent *db.Agent, task *db.Task, q
 	cc := skills.NewCallContext(agent.ID, agent.Slug, task.ContextID, true)
 
 	quota := chat.Quota{DB: d.DB, DailyNano: d.Cfg.QuotaDailyNano,
-		GuestDailyNano: d.Cfg.GuestQuotaDailyNano,
+		DemoDailyNano: d.Cfg.DemoQuotaDailyNano,
 		PriceInputNano: d.Cfg.PriceInputNano, PriceOutputNano: d.Cfg.PriceOutputNano}
 	blocked, usageSink := quota.Gate(ctx, agent.ID, agent.Hidden)
 	if blocked {
-		return &Error{Code: codeInternalError, Message: "daily token quota exceeded — renews at midnight UTC"}
+		return "", &Error{Code: codeInternalError, Message: "daily token quota exceeded — renews at midnight UTC"}
 	}
 
 	opts := chat.Options{
@@ -528,21 +563,111 @@ func (d *Deps) runAskLoop(ctx context.Context, agent *db.Agent, task *db.Task, q
 	}
 	if err2 != nil {
 		slog.Error("a2a: ask loop failed", slog.Any("err", err2))
-		return &Error{Code: codeInternalError, Message: "LLM reply failed: " + err2.Error()}
+		return "", &Error{Code: codeInternalError, Message: "LLM reply failed: " + err2.Error()}
 	}
 	if strings.TrimSpace(reply) == "" {
-		return &Error{Code: codeInternalError, Message: "model returned an empty reply"}
+		return "", &Error{Code: codeInternalError, Message: "model returned an empty reply"}
+	}
+	if stateless {
+		// The reply lives only in the response — the caller owns the
+		// transcript; the task store records the completed state.
+		if err := d.DB.UpdateTaskState(ctx, task.ID, stateCompleted, ""); err != nil {
+			return "", &Error{Code: codeInternalError, Message: "task completion failed"}
+		}
+		return reply, nil
 	}
 	if err := d.DB.AppendTaskMessage(ctx, &db.TaskMessage{
 		TaskID: task.ID, Role: "agent",
 		Parts: db.JSONMarshal([]Part{{Kind: "text", Text: reply}}),
 	}); err != nil {
-		return &Error{Code: codeInternalError, Message: "reply persistence failed"}
+		return "", &Error{Code: codeInternalError, Message: "reply persistence failed"}
 	}
 	if err := d.DB.UpdateTaskState(ctx, task.ID, stateCompleted, ""); err != nil {
-		return &Error{Code: codeInternalError, Message: "task completion failed"}
+		return "", &Error{Code: codeInternalError, Message: "task completion failed"}
 	}
-	return nil
+	return reply, nil
+}
+
+// maxClientHistoryTurns bounds the caller-supplied history array
+// (defensive cap — a runaway payload must not wedge the engine).
+const maxClientHistoryTurns = 400
+
+// clientHistory extracts the caller-supplied conversation history from
+// message metadata (metadata.history): an array of
+// {role:"user"|"agent"|"assistant", text:"…"} entries, OLDEST first,
+// EXCLUDING the current turn (the text of the message itself).
+//
+// Presence of the key with an array value makes the turn STATELESS:
+// the hub builds the engine context from the request alone and
+// persists NO message content — the task store keeps task metadata
+// only (state, timestamps), so arbitrarily large messages never reach
+// the disk and the caller owns the transcript. A missing key or a
+// non-array value → (nil, false): the legacy stored-context behavior
+// (inbound agent relays keep their accumulated context).
+func clientHistory(meta map[string]any) ([]llm.Message, bool) {
+	raw, ok := meta["history"]
+	if !ok {
+		return nil, false
+	}
+	arr, ok := raw.([]any)
+	if !ok {
+		return nil, false
+	}
+	if len(arr) > maxClientHistoryTurns {
+		arr = arr[len(arr)-maxClientHistoryTurns:]
+	}
+	out := make([]llm.Message, 0, len(arr))
+	for _, e := range arr {
+		entry, ok := e.(map[string]any)
+		if !ok {
+			continue
+		}
+		text, _ := entry["text"].(string)
+		text = strings.TrimSpace(text)
+		if text == "" {
+			continue
+		}
+		role, _ := entry["role"].(string)
+		switch role {
+		case "user":
+		case "agent", "assistant":
+			role = "assistant"
+		default:
+			continue
+		}
+		out = append(out, llm.Message{Role: role, Content: text})
+	}
+	return out, true
+}
+
+// appendUserTurn appends the current question as the final user turn of
+// a stateless history. Defensive dedupe: a caller that already included
+// the question as its last history entry does not get it doubled.
+func appendUserTurn(history []llm.Message, question string) []llm.Message {
+	if n := len(history); n > 0 && history[n-1].Role == "user" &&
+		strings.TrimSpace(history[n-1].Content) == question {
+		return history
+	}
+	return append(history, llm.Message{Role: "user", Content: question})
+}
+
+// turnHistory builds the RESPONSE-ONLY history of a stateless turn:
+// [user question, agent reply] — assembled in memory, never read back
+// from the task store (the task stores no message content). agentMeta
+// carries response metadata for the reply (e.g. the guardrail stub's
+// {"dangerous":true}); empty = none.
+func turnHistory(question, reply, agentMeta string) []Message {
+	agentMsg := Message{Role: "agent", Parts: []Part{{Kind: "text", Text: reply}}}
+	if agentMeta != "" {
+		var m map[string]any
+		if json.Unmarshal([]byte(agentMeta), &m) == nil {
+			agentMsg.Metadata = m
+		}
+	}
+	return []Message{
+		{Role: "user", Parts: []Part{{Kind: "text", Text: question}}},
+		agentMsg,
+	}
 }
 
 // skillArgs extracts the JSON arguments object of a skill message.
@@ -580,18 +705,29 @@ func skillArgs(msg Message) (string, error) {
 	return "{}", nil
 }
 
-// hostedReply answers via the recipient's LLM persona using this
-// context's recent task_messages, then persists the reply.
-func (d *Deps) hostedReply(ctx context.Context, agent *db.Agent, task *db.Task) (*Task, *Error) {
+// hostedReply answers via the recipient's LLM persona. STATELESS turns
+// (the caller sent metadata.history) build the context from the request
+// alone and persist NO message content — the reply rides the response
+// history. Legacy turns (inbound agent relays) keep the stored-context
+// behavior: the context accumulates in the receiver's task store and
+// the reply is persisted.
+func (d *Deps) hostedReply(ctx context.Context, agent *db.Agent, task *db.Task, msg Message, stateless bool, clientHist []llm.Message) (*Task, *Error) {
+	question := strings.TrimSpace(msg.Text())
 	system, err := d.Persona.Assemble(ctx, agent, "")
 	if err != nil {
 		return nil, &Error{Code: codeInternalError, Message: "prompt assembly failed"}
 	}
-	stored, err := d.DB.ListContextTaskMessages(ctx, agent.ID, task.ContextID)
-	if err != nil {
-		return nil, &Error{Code: codeInternalError, Message: "history load failed"}
+	var history []llm.Message
+	if stateless {
+		history = append(history, clientHist...)
+		history = appendUserTurn(history, question)
+	} else {
+		stored, err := d.DB.ListContextTaskMessages(ctx, agent.ID, task.ContextID)
+		if err != nil {
+			return nil, &Error{Code: codeInternalError, Message: "history load failed"}
+		}
+		history = historyFromTaskMessages(stored)
 	}
-	history := historyFromTaskMessages(stored)
 
 	// Guardrails of the engine: inside a conversation that was itself
 	// initiated by contact_agent, contact_agent is disallowed (no
@@ -602,7 +738,7 @@ func (d *Deps) hostedReply(ctx context.Context, agent *db.Agent, task *db.Task) 
 	// §QUOTA: the RECEIVING agent pays for inbound A2A generations —
 	// per-agent meter (2026-12-15 restructure) + pre-check.
 	quota := chat.Quota{DB: d.DB, DailyNano: d.Cfg.QuotaDailyNano,
-		GuestDailyNano: d.Cfg.GuestQuotaDailyNano,
+		DemoDailyNano: d.Cfg.DemoQuotaDailyNano,
 		PriceInputNano: d.Cfg.PriceInputNano, PriceOutputNano: d.Cfg.PriceOutputNano}
 	blocked, usageSink := quota.Gate(ctx, agent.ID, agent.Hidden)
 	if blocked {
@@ -627,11 +763,26 @@ func (d *Deps) hostedReply(ctx context.Context, agent *db.Agent, task *db.Task) 
 	if strings.TrimSpace(reply) == "" {
 		return nil, &Error{Code: codeInternalError, Message: "model returned an empty reply"}
 	}
-	// A guardrail stub is persisted marked "dangerous" so the guard
-	// persists in the task history.
+	// A guardrail stub is marked "dangerous" so the guard persists in
+	// the task history (legacy) / the response history (stateless).
 	meta := ""
 	if guarded {
 		meta = chat.DangerousMeta
+	}
+	if stateless {
+		// The reply lives only in the response — the caller owns the
+		// transcript; the task store records the completed state.
+		if err := d.DB.UpdateTaskState(ctx, task.ID, stateCompleted, ""); err != nil {
+			slog.Error("a2a: task completion failed", slog.Any("err", err))
+		}
+		result, bErr := d.buildTaskResult(ctx, agent, task, stateCompleted)
+		if bErr != nil {
+			return nil, bErr
+		}
+		result.History = turnHistory(question, reply, meta)
+		slog.Info("a2a: hosted reply (stateless)",
+			slog.String("task_id", task.ID), slog.String("agent", agent.Slug))
+		return result, nil
 	}
 	if err := d.DB.AppendTaskMessage(ctx, &db.TaskMessage{
 		TaskID: task.ID, Role: "agent",
@@ -650,14 +801,14 @@ func (d *Deps) hostedReply(ctx context.Context, agent *db.Agent, task *db.Task) 
 }
 
 // hostTools composes the tool set of an inbound hosted reply: the full
-// hub skill set; a guest sandbox (hidden) agent is restricted to
+// hub skill set; a demo sandbox (hidden) agent is restricted to
 // search_contacts + contact_agent — networking and get_owner_contact
 // are physically absent from every turn (owner directive 2026-12-15;
 // carried over from the removed /api chat surface).
 func hostTools(agent *db.Agent) []llm.Tool {
 	tools := skills.Definitions()
 	if agent.Hidden {
-		tools = chat.GuestTools(tools)
+		tools = chat.DemoTools(tools)
 	}
 	return tools
 }

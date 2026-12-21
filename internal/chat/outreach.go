@@ -88,21 +88,21 @@ func UserChatTools(all []llm.Tool, allowOutreach bool) []llm.Tool {
 	return out
 }
 
-// GuestTools composes the per-turn tool set of a GUEST sandbox agent
+// DemoTools composes the per-turn tool set of a DEMO sandbox agent
 // (owner directive 2026-12-15): search_contacts + contact_agent ONLY —
 // networking (bond-building) and get_owner_contact (contact-info
 // requests) are physically absent from every turn. Order preserved.
 // The agent-to-agent surface is irrelevant here: hidden agents are
 // unreachable inbound (resolveAgent 404), so this composes only the
-// guest's own dialog turns.
-func GuestTools(all []llm.Tool) []llm.Tool {
-	guestSkillIDs := map[string]bool{
+// demo's own dialog turns.
+func DemoTools(all []llm.Tool) []llm.Tool {
+	demoSkillIDs := map[string]bool{
 		skills.SkillSearchContacts: true,
 		skills.SkillContactAgent:   true,
 	}
 	out := make([]llm.Tool, 0, len(all))
 	for _, t := range all {
-		if guestSkillIDs[t.Function.Name] {
+		if demoSkillIDs[t.Function.Name] {
 			out = append(out, t)
 		}
 	}

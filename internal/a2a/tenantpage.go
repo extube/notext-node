@@ -227,7 +227,7 @@ func (d *Deps) tenantPage(w http.ResponseWriter, r *http.Request) {
 	slug := r.PathValue("slug")
 	agent, err := d.DB.GetAgentBySlug(r.Context(), slug)
 	if err == db.ErrNotFound || (err == nil && agent.Hidden) {
-		// Hidden (guest sandbox) agents are invisible: their page is a
+		// Hidden (demo sandbox) agents are invisible: their page is a
 		// clean 404 — the slug's existence is not even confirmed.
 		d.tenantPageNotFound(w)
 		return

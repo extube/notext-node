@@ -1,51 +1,30 @@
-// Guest mode (owner directive 2026-12-15 — plan
-// docs/GUEST-MODE-PLAN.md, implemented on approval).
+// Guest user type (owner directive 2026-12-21): a FULL anonymous
+// account created from /login — the same limits as a GitHub user, full
+// agent ownership/management. Its ONLY credentials are FOUR passkeys
+// (`xxxx-xxxx-xxxx-xxxx` each), delivered ONCE as plaintext in the
+// creation response and stored as sha256 hashes only; any single
+// passkey logs the user in later. The account is permanent (no TTL
+// sweep, no device binding).
 //
-//	POST /api/auth/guest  →  a real guest session + a sandbox agent
+//	POST /api/auth/guest    →  create the guest user + the 4 passkeys
+//	POST /api/auth/passkey  →  log in with one passkey
 //
-// The endpoint is the ONLY guest entry: it issues a real `a2u_`
-// session (same tail as the GitHub callback) for a guest user
-// (users.kind='guest') and auto-provisions the guest's ONE sandbox
-// agent (agents.hidden=1, name "Guest") — a real, fully functional
-// agent restricted to the guest scope:
-//
-//   - it chats through its own raw a2h_ token (delivered ONCE in the
-//     response, stored by the client like any agent token);
-//   - its chat turns offer ONLY search_contacts + contact_agent
-//     (networking / get_owner_contact are physically absent — chat
-//     GuestTools filter);
-//   - it is INVISIBLE to the rest of the network: excluded from the
-//     public directory, the hub skills (search_contacts, networking,
-//     the empty-search fallback), the interaction graph, and inbound
-//     A2A (resolveAgent answers not_found);
-//   - it bills the lower guest quota (20% of the user budget).
-//
-// Abuse controls (mandatory per owner):
-//   - the endpoint has its OWN, stricter IP limiter (burst 3, refill
-//     5m by default) — it never shares the /api/auth budget;
-//   - DEVICE BINDING blocks multi-session farming: the httpOnly
-//     `notext_guest` cookie holds a random device token; the guest
-//     user's synthetic GitHub id is DERIVED from it
-//     (FNV-1a of "guest:"+device), so every call from the same
-//     browser upserts into the SAME user — one browser = one guest
-//     user = one sandbox agent, no new rows;
-//   - the global guest cap (A2A_HUB_GUEST_MAX_USERS) fails closed
-//     (503 guest_capacity) — no eviction in v1, the TTL sweeper frees
-//     slots;
-//   - the lazy TTL sweep (A2A_HUB_GUEST_TTL, default 7d) runs on
-//     every guest-auth call: guest users older than the TTL are
-//     purged together with their sandbox agents, chats and sessions.
+// Both endpoints carry their OWN, stricter IP limiters (the creation
+// flood cannot exhaust the auth budget; the passkey login is the
+// brute-force guard). The consent body ({policy_version}) persists the
+// entry-gate acceptance exactly like the demo endpoint (task 248).
 package api
 
 import (
-	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
-	"fmt"
-	"hash/fnv"
 	"io"
 	"log/slog"
 	"net"
 	"net/http"
+	"regexp"
 	"strings"
 	"time"
 
@@ -53,137 +32,177 @@ import (
 	"a2ahub/internal/skills"
 )
 
-// guestCookie is the httpOnly device-binding cookie of the guest
-// flow. Only a hash-free random token rides in it; the guest USER is
-// derived deterministically from it (no device table).
-const guestCookie = "notext_guest"
+// guestPasskeyRe validates a normalized passkey: exactly 16 hex chars
+// (the wire format `xxxx-xxxx-xxxx-xxxx` is normalized before the
+// check — dashes/spaces stripped, lowercased).
+var guestPasskeyRe = regexp.MustCompile(`^[0-9a-f]{16}$`)
 
-// guestDeviceGitHubID derives the synthetic GitHub id of a guest user
-// from the raw device token: negative FNV-1a 64 of "guest:"+raw,
-// masked to 63 bits — deterministic per device (re-visits upsert into
-// the same user), negative so it can never collide with a real
-// (positive) GitHub id.
-func guestDeviceGitHubID(deviceRaw string) int64 {
-	h := fnv.New64a()
-	_, _ = h.Write([]byte("guest:" + deviceRaw))
-	return -int64(h.Sum64() & (1<<63 - 1))
+// generatePasskey returns ONE passkey in the `xxxx-xxxx-xxxx-xxxx`
+// wire format (16 hex chars from crypto/rand).
+func generatePasskey() (string, error) {
+	var b [8]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "", err
+	}
+	h := hex.EncodeToString(b[:])
+	return h[:4] + "-" + h[4:8] + "-" + h[8:12] + "-" + h[12:16], nil
 }
 
-// guestLoginSuffix returns an 8-hex slug suffix derived from the
-// device token (stable per device: the same browser always regenerates
-// the same candidate slug, so repeat visits never race the slug pool).
-func guestLoginSuffix(deviceRaw string) string {
-	h := fnv.New64a()
-	_, _ = h.Write([]byte("guest-slug:" + deviceRaw))
-	return fmt.Sprintf("%016x", h.Sum64())[:8]
+// normalizePasskey strips dashes/spaces and lowercases — the stored
+// hash is taken over the normalized form only.
+func normalizePasskey(passkey string) string {
+	r := strings.Map(func(c rune) rune {
+		switch c {
+		case '-', ' ', '\t':
+			return -1
+		}
+		return c
+	}, strings.ToLower(strings.TrimSpace(passkey)))
+	return r
 }
 
-// limitGuest guards the guest endpoint with its own, stricter budget
-// (separate limiter instance — a guest flood cannot exhaust the
-// /api/auth budget).
+// hashPasskey is the sha256-hex of the normalized passkey (the same
+// hash-at-rest convention as sessions and agent tokens).
+func hashPasskey(passkey string) string {
+	sum := sha256.Sum256([]byte(normalizePasskey(passkey)))
+	return hex.EncodeToString(sum[:])
+}
+
+// limitGuest guards the guest-creation endpoint with its own, stricter
+// budget (a guest flood cannot exhaust the /api/auth budget).
 func (d *Deps) limitGuest(next http.HandlerFunc) http.HandlerFunc {
+	return d.limitBy(d.guestLimiter, "too many guest attempts from this address", next)
+}
+
+// limitPasskey guards the passkey-login endpoint (the brute-force
+// guard: ~10 bursts, one refill per 30s by default).
+func (d *Deps) limitPasskey(next http.HandlerFunc) http.HandlerFunc {
+	return d.limitBy(d.passkeyLimiter, "too many passkey attempts from this address", next)
+}
+
+// limitBy is the shared IP-limiter wrapper (the per-endpoint limiter
+// instance + the client host).
+func (d *Deps) limitBy(l *limiter, message string, next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		key, _, err := net.SplitHostPort(r.RemoteAddr)
 		if err != nil {
 			key = r.RemoteAddr
 		}
-		if !d.guestLimiter.allow(key) {
+		if !l.allow(key) {
 			w.Header().Set("Retry-After", "10")
-			writeErr(w, http.StatusTooManyRequests, "rate_limited", "too many guest attempts from this address")
+			writeErr(w, http.StatusTooManyRequests, "rate_limited", message)
 			return
 		}
 		next(w, r)
 	}
 }
 
-// guestLogin handles POST /api/auth/guest.
-func (d *Deps) guestLogin(w http.ResponseWriter, r *http.Request) {
-	ctx := r.Context()
-
-	// The lazy TTL sweep: guests (and their sandbox agents, chats and
-	// sessions) older than the TTL are purged on every guest-auth
-	// call — no background goroutine needed.
-	if n, err := d.sweepGuests(ctx); err != nil {
-		slog.Warn("api: guest sweep failed", slog.Any("err", err))
-	} else if n > 0 {
-		slog.Info("api: guest sweep purged", slog.Int("users", n))
-	}
-
-	// The entry consent (task 248, compliance P0): the web gate sends
-	// {policy_version} in the body; an absent/empty payload (old
-	// clients, pre-gate) leaves the row untouched.
-	var consentBody struct {
-		PolicyVersion string `json:"policy_version"`
+// guestConsentBody decodes the creation body: the optional
+// {policy_version} consent (task 248) plus the REQUIRED agent payload —
+// the guest account is created TOGETHER with its first agent (owner
+// directive 2026-12-21: the user fills the /record form first; a guest
+// without an agent never exists).
+func readGuestBody(r *http.Request) (policyVersion string, agent *registerBody) {
+	var body struct {
+		PolicyVersion string        `json:"policy_version"`
+		Agent         *registerBody `json:"agent"`
 	}
 	if r.Body != nil {
-		if err := json.NewDecoder(r.Body).Decode(&consentBody); err != nil && err != io.EOF {
-			// Not a JSON body — tolerate (the old clients send none);
-			// a malformed NON-empty body is not a consent.
-			consentBody.PolicyVersion = ""
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil && err != io.EOF {
+			body.PolicyVersion = ""
 		}
 	}
-	policyVersion := strings.TrimSpace(consentBody.PolicyVersion)
+	return strings.TrimSpace(body.PolicyVersion), body.Agent
+}
+
+// guestCreate handles POST /api/auth/guest: creates a fresh guest user
+// (kind 'guest', login guest-<8hex>, name "Guest") with FOUR passkeys,
+// registers its FIRST AGENT from the required `agent` body (the /record
+// form — the same buildAgent validation as POST /api/me/agents;
+// owner directive 2026-12-21: a guest exists only WITH an agent), and
+// issues a session (the same a2u_ tail as the GitHub callback). The
+// answer carries the passkeys in plaintext — THE ONLY time they exist
+// outside the hash — plus the agent's raw a2h_ token (shown-once, like
+// the demo answer).
+func (d *Deps) guestCreate(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+
+	// The body: the consent version + the REQUIRED agent payload.
+	policyVersion, agentPayload := readGuestBody(r)
 	if policyVersion != "" && !consentVersionRe.MatchString(policyVersion) {
 		writeErr(w, http.StatusBadRequest, "invalid_consent",
 			"consent policy version must be 1-64 chars [0-9A-Za-z._-]")
 		return
 	}
 
-	// Device binding: read (or mint) the device token. A KNOWN device
-	// (its derived user row already exists) re-enters that user — the
-	// multi-session block. A fresh device is subject to the global
-	// guest cap BEFORE any row is created (fail closed).
-	deviceRaw := guestCookieValue(r)
-	if deviceRaw == "" {
-		raw, err := randomTokenRaw()
-		if err != nil {
-			slog.Error("api: guest device token generation failed", slog.Any("err", err))
-			writeErr(w, http.StatusInternalServerError, "internal", "guest login failed")
-			return
-		}
-		deviceRaw = raw
-	}
-
-	// Known-device probe: the guest user derived from this device
-	// token already exists? (A forged random cookie derives an unknown
-	// id → still a fresh device → still capped. No device table
-	// needed.)
-	githubID := guestDeviceGitHubID(deviceRaw)
-	if _, err := d.DB.GetUserByGitHubID(ctx, githubID); err == nil {
-		// Known device.
-	} else if err != db.ErrNotFound {
-		slog.Error("api: guest device probe failed", slog.Any("err", err))
-		writeErr(w, http.StatusInternalServerError, "internal", "guest login failed")
-		return
-	} else {
-		// Fresh device — the global guest cap applies.
-		n, err := d.DB.CountUsersByKind(ctx, db.UserKindGuest)
-		if err != nil {
-			slog.Error("api: guest count failed", slog.Any("err", err))
-			writeErr(w, http.StatusInternalServerError, "internal", "guest login failed")
-			return
-		}
-		if n >= d.Cfg.GuestMaxUsers {
-			writeErr(w, http.StatusServiceUnavailable, "guest_capacity",
-				"the hub's guest capacity is exhausted — try again later")
-			return
-		}
-	}
-
-	// Upsert the guest user (kind is INSERT-only: a known device keeps
-	// its existing user row untouched apart from login/name refresh).
-	suffix := guestLoginSuffix(deviceRaw)
-	login := "guest-" + suffix
-	user, err := d.DB.UpsertUserByGitHubID(ctx, guestDeviceGitHubID(deviceRaw), login, "Guest", "", db.UserKindGuest)
+	// The global guest cap (fail closed, no eviction) BEFORE any
+	// validation work or row creation.
+	n, err := d.DB.CountUsersByKind(ctx, db.UserKindGuest)
 	if err != nil {
-		slog.Error("api: guest user upsert failed", slog.Any("err", err))
+		slog.Error("api: guest count failed", slog.Any("err", err))
 		writeErr(w, http.StatusInternalServerError, "internal", "guest login failed")
 		return
 	}
-	// The entry consent (task 248): persist BEFORE any fallible tail so
-	// the acceptance is never lost to a later failure; the response
-	// carries the FRESH record (a reload — the upserted struct predates
-	// the consent write).
+	if n >= d.Cfg.GuestMaxUsers {
+		writeErr(w, http.StatusServiceUnavailable, "guest_capacity",
+			"the hub's guest capacity is exhausted — try again later")
+		return
+	}
+
+	// The agent payload is REQUIRED (owner directive 2026-12-21: the
+	// user fills the /record form first; a guest exists only WITH its
+	// agent). The SAME validation as POST /api/me/agents — slug shape,
+	// contacts, url_mode — runs BEFORE any row is created (a failed
+	// request leaves nothing behind).
+	if agentPayload == nil {
+		writeErr(w, http.StatusBadRequest, "bad_request",
+			"the guest account is created together with its agent — fill the /record form and send the agent payload")
+		return
+	}
+	agentPayload.Slug = strings.TrimSpace(agentPayload.Slug)
+	if !d.rejectBadSlug(w, r, agentPayload.Slug) {
+		return
+	}
+	// The slug must be FREE before the user row exists: a late conflict
+	// would orphan the guest (a user with no agent and no passkeys —
+	// unusable and counted against the cap). The same 409 the register
+	// conflict produces.
+	var taken int
+	if err := d.DB.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM agents WHERE slug = ?`, agentPayload.Slug).Scan(&taken); err != nil {
+		slog.Error("api: guest slug probe failed", slog.Any("err", err))
+		writeErr(w, http.StatusInternalServerError, "internal", "guest login failed")
+		return
+	}
+	if taken > 0 {
+		writeErr(w, http.StatusConflict, "conflict", "slug already taken: "+agentPayload.Slug)
+		return
+	}
+	if !d.rejectBadRegistrationContacts(w, &agentPayload.Contacts) {
+		return
+	}
+	agent, agentToken, ok := d.buildAgent(w, r, agentPayload)
+	if !ok {
+		return
+	}
+
+	// Fresh user: a random negative synthetic GitHub id (63-bit, the
+	// same trick the demo binding uses — it can never collide with a
+	// real positive id; the passkeys, not the id, are the credentials).
+	suffixBytes := make([]byte, 4)
+	if _, err := rand.Read(suffixBytes); err != nil {
+		slog.Error("api: guest suffix generation failed", slog.Any("err", err))
+		writeErr(w, http.StatusInternalServerError, "internal", "guest login failed")
+		return
+	}
+	suffix := hex.EncodeToString(suffixBytes)
+	user, err := d.DB.UpsertUserByGitHubID(ctx, syntheticGuestGitHubID(suffixBytes),
+		"guest-"+suffix, "Guest", "", db.UserKindGuest)
+	if err != nil {
+		slog.Error("api: guest user create failed", slog.Any("err", err))
+		writeErr(w, http.StatusInternalServerError, "internal", "guest login failed")
+		return
+	}
 	if policyVersion != "" {
 		if err := d.DB.SetConsent(ctx, user.ID, policyVersion); err != nil {
 			slog.Error("api: consent persist failed", slog.Any("err", err))
@@ -192,202 +211,181 @@ func (d *Deps) guestLogin(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// Provision the sandbox agent once (one agent per guest).
-	agent, agentToken, err := d.provisionSandboxAgent(ctx, user, deviceRaw)
-	if err != nil {
-		slog.Error("api: sandbox agent provisioning failed", slog.Any("err", err))
+	// The agent payload is REQUIRED (owner directive 2026-12-21: the
+	// user fills the /record form first; a guest exists only WITH its
+	// agent). The SAME validation as POST /api/me/agents — slug shape,
+	// contacts, url_mode — then the owned registration.
+	if agentPayload == nil {
+		writeErr(w, http.StatusBadRequest, "bad_request",
+			"the guest account is created together with its agent — fill the /record form and send the agent payload")
+		return
+	}
+	agentPayload.Slug = strings.TrimSpace(agentPayload.Slug)
+	if !d.rejectBadSlug(w, r, agentPayload.Slug) {
+		return
+	}
+	if !d.rejectBadRegistrationContacts(w, &agentPayload.Contacts) {
+		return
+	}
+	agent.OwnerUserID = user.ID
+	if err := d.DB.RegisterAgent(agent, skills.HubSkillSeeds(), bootstrapFiles(agent)); err != nil {
+		if err == db.ErrConflict {
+			writeErr(w, http.StatusConflict, "conflict", "slug already taken: "+agent.Slug)
+			return
+		}
+		slog.Error("api: guest agent register failed", slog.Any("err", err))
+		writeErr(w, http.StatusInternalServerError, "internal", "guest login failed")
+		return
+	}
+	if len(agentPayload.Contacts) > 0 {
+		if err := d.createRegistrationContacts(ctx, agent.ID, agentPayload.Contacts); err != nil {
+			slog.Error("api: guest registration contacts failed", slog.Any("err", err))
+			writeErr(w, http.StatusInternalServerError, "internal", "guest login failed")
+			return
+		}
+	}
+	slog.Info("api: guest agent registered",
+		slog.String("slug", agent.Slug), slog.String("id", agent.ID),
+		slog.Int("contacts", len(agentPayload.Contacts)))
+
+	// FOUR passkeys — plaintext once in this answer, hashes at rest.
+	passkeys := make([]string, 0, 4)
+	hashes := make([]string, 0, 4)
+	for i := 0; i < 4; i++ {
+		pk, err := generatePasskey()
+		if err != nil {
+			slog.Error("api: passkey generation failed", slog.Any("err", err))
+			writeErr(w, http.StatusInternalServerError, "internal", "guest login failed")
+			return
+		}
+		passkeys = append(passkeys, pk)
+		hashes = append(hashes, hashPasskey(pk))
+	}
+	if err := d.DB.CreateUserPasskeys(ctx, user.ID, hashes); err != nil {
+		slog.Error("api: passkey store failed", slog.Any("err", err))
 		writeErr(w, http.StatusInternalServerError, "internal", "guest login failed")
 		return
 	}
 
-	// Session tail — the same credential machinery as the GitHub
-	// callback, but the answer carries the sandbox agent's RAW a2h_
-	// token (shown-once convention; the client stores it like any
-	// agent token and chats with it).
+	d.writeSessionPayload(w, r, user, map[string]any{
+		"passkeys":    passkeys,
+		"agent_token": agentToken,
+		"agent":       summarize(agent, d.Cfg.InteractionURL(agent.Slug)),
+	})
+}
+
+// guestPasskeyMint handles POST /api/me/passkeys (session): a guest
+// creates ONE new passkey from the settings — the plaintext rides the
+// answer ONCE (shown-once discipline, hashes only at rest). Guest-only
+// (the other kinds authenticate by GitHub / device binding); a cap
+// bounds the passkey pool.
+func (d *Deps) guestPasskeyMint(w http.ResponseWriter, r *http.Request) {
+	user := d.requireUser(w, r)
+	if user == nil {
+		return
+	}
+	if user.Kind != db.UserKindGuest {
+		writeErr(w, http.StatusForbidden, "not_guest",
+			"only guest accounts mint passkeys — GitHub users log in by GitHub, demos by the device binding")
+		return
+	}
+	var n int
+	if err := d.DB.QueryRowContext(r.Context(),
+		`SELECT COUNT(*) FROM user_passkeys WHERE user_id = ?`, user.ID).Scan(&n); err != nil {
+		slog.Error("api: passkey count failed", slog.Any("err", err))
+		writeErr(w, http.StatusInternalServerError, "internal", "mint failed")
+		return
+	}
+	const passkeyCap = 10
+	if n >= passkeyCap {
+		writeErr(w, http.StatusConflict, "passkey_limit",
+			"the passkey pool is full (10) — a passkey cannot be removed in v1")
+		return
+	}
+	passkey, err := generatePasskey()
+	if err != nil {
+		slog.Error("api: passkey generation failed", slog.Any("err", err))
+		writeErr(w, http.StatusInternalServerError, "internal", "mint failed")
+		return
+	}
+	if err := d.DB.CreateUserPasskeys(r.Context(), user.ID, []string{hashPasskey(passkey)}); err != nil {
+		slog.Error("api: passkey store failed", slog.Any("err", err))
+		writeErr(w, http.StatusInternalServerError, "internal", "mint failed")
+		return
+	}
+	slog.Info("api: guest passkey minted", slog.String("user_id", user.ID))
+	writeJSON(w, http.StatusCreated, map[string]any{"passkey": passkey})
+}
+
+// guestPasskeyLogin handles POST /api/auth/passkey {passkey}: resolves
+// the passkey's hash to its user and issues a session (the standard
+// tail — no passkeys ride a login answer).
+func (d *Deps) guestPasskeyLogin(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Passkey string `json:"passkey"`
+	}
+	if !decodeJSON(w, r, &body) {
+		return
+	}
+	if !guestPasskeyRe.MatchString(normalizePasskey(body.Passkey)) {
+		writeErr(w, http.StatusBadRequest, "bad_request", "the passkey must be 16 hex chars (xxxx-xxxx-xxxx-xxxx)")
+		return
+	}
+	user, err := d.DB.FindUserByPasskeyHash(r.Context(), hashPasskey(body.Passkey))
+	if err == db.ErrNotFound {
+		writeErr(w, http.StatusUnauthorized, "invalid_passkey",
+			"no account matches this passkey — check it and try again")
+		return
+	}
+	if err != nil {
+		slog.Error("api: passkey lookup failed", slog.Any("err", err))
+		writeErr(w, http.StatusInternalServerError, "internal", "login failed")
+		return
+	}
+	slog.Info("api: guest passkey login", slog.String("user_id", user.ID))
+	d.writeSessionPayload(w, r, user, nil)
+}
+
+// writeSessionPayload is the guest tail of issueSession (auth_github):
+// the same a2u_ session machinery, with `kind` surfaced (the frontend
+// session store reads /api/me anyway) and the caller's extra fields
+// merged into the answer (the creation's passkeys).
+func (d *Deps) writeSessionPayload(w http.ResponseWriter, r *http.Request, user *db.User, extra map[string]any) {
 	token, err := GenerateSessionToken()
 	if err != nil {
 		slog.Error("api: session token generation failed", slog.Any("err", err))
-		writeErr(w, http.StatusInternalServerError, "internal", "guest login failed")
+		writeErr(w, http.StatusInternalServerError, "internal", "token generation failed")
 		return
 	}
-	if err := d.DB.CreateSession(ctx, HashToken(token), user.ID,
+	if err := d.DB.CreateSession(r.Context(), HashToken(token), user.ID,
 		time.Now().Add(d.Cfg.SessionTTL)); err != nil {
-		slog.Error("api: guest session create failed", slog.Any("err", err))
-		writeErr(w, http.StatusInternalServerError, "internal", "guest login failed")
+		slog.Error("api: session create failed", slog.Any("err", err))
+		writeErr(w, http.StatusInternalServerError, "internal", "session creation failed")
 		return
 	}
 	d.setSessionCookie(w, token)
-	// Always (re)set the device cookie: its value is what binds this
-	// browser to its guest user, whatever the probe found.
-	d.setGuestCookie(w, deviceRaw)
-	// The consent fields ride the payload too (task 248 — same as the
-	// session tail in issueSession).
 	consentAt, consentVersion := consentOf(user)
-	writeJSON(w, http.StatusOK, map[string]any{
+	payload := map[string]any{
 		"token": token,
 		"user": map[string]any{
 			"id": user.ID, "login": user.Login, "name": user.Name,
 			"avatar_url": user.AvatarURL, "kind": user.Kind,
 			"consent_at": consentAt, "consent_policy_version": consentVersion,
 		},
-		"agent_token": agentToken,
-		"agent":       summarize(agent, d.Cfg.InteractionURL(agent.Slug)),
-	})
+	}
+	for k, v := range extra {
+		payload[k] = v
+	}
+	writeJSON(w, http.StatusOK, payload)
 }
 
-// guestCookieValue reads the device token from the guest cookie
-// (absent → "").
-func guestCookieValue(r *http.Request) string {
-	if c, err := r.Cookie(guestCookie); err == nil {
-		return c.Value
-	}
-	return ""
+// syntheticGuestGitHubID derives a fresh, random negative synthetic
+// GitHub id for a new guest user (63-bit — it can never collide with a
+// real positive GitHub id; guests are created FRESH every time, there
+// is no id-based identity).
+func syntheticGuestGitHubID(seed []byte) int64 {
+	sum := sha256.Sum256(seed)
+	v := int64(sum[0]) | int64(sum[1])<<8 | int64(sum[2])<<16 | int64(sum[3])<<24 |
+		int64(sum[4])<<32 | int64(sum[5])<<40 | int64(sum[6])<<48 | int64(sum[7])<<56
+	return -(v & (1<<63 - 1))
 }
-
-// setGuestCookie writes the device-binding cookie (httpOnly,
-// SameSite=Lax, Secure on https, ~1 year — the binding is meant to
-// outlive sessions; the TTL sweeper decides the data's lifetime).
-func (d *Deps) setGuestCookie(w http.ResponseWriter, deviceRaw string) {
-	http.SetCookie(w, &http.Cookie{
-		Name:     guestCookie,
-		Value:    deviceRaw,
-		Path:     "/",
-		MaxAge:   365 * 24 * 3600,
-		HttpOnly: true,
-		Secure:   d.secureCookies(),
-		SameSite: http.SameSiteLaxMode,
-	})
-}
-
-// sweepGuests purges the guest users created before the TTL cutoff:
-// their agents first (DeleteAgent cascades files, profiles,
-// conversations and tasks and records the slug cool-down), then the
-// users themselves (sessions cascade). Best-effort per user.
-func (d *Deps) sweepGuests(ctx context.Context) (int, error) {
-	cutoff := time.Now().Add(-d.Cfg.GuestTTL)
-	ids, err := d.DB.ListGuestUserIDs(ctx, cutoff)
-	if err != nil {
-		return 0, err
-	}
-	purged := 0
-	for _, id := range ids {
-		agentIDs, err := d.DB.ListAgentIDsByOwner(ctx, id)
-		if err != nil {
-			slog.Warn("api: guest sweep agent list failed", slog.String("user", id), slog.Any("err", err))
-			continue
-		}
-		for _, agentID := range agentIDs {
-			if err := d.DB.DeleteAgent(ctx, agentID); err != nil && err != db.ErrNotFound {
-				slog.Warn("api: guest sweep agent delete failed", slog.String("agent", agentID), slog.Any("err", err))
-				continue
-			}
-		}
-		if _, err := d.DB.ExecContext(ctx, `DELETE FROM users WHERE id = ? AND kind = ?`, id, db.UserKindGuest); err != nil {
-			slog.Warn("api: guest sweep user delete failed", slog.String("user", id), slog.Any("err", err))
-			continue
-		}
-		purged++
-	}
-	return purged, nil
-}
-
-// provisionSandboxAgent ensures the guest owns exactly one sandbox
-// agent (name "Guest", hidden). The slug is device-derived (stable
-// across re-visits); on a rare collision a random suffix is retried.
-// The returned raw a2h_ token is non-empty ONLY when the agent was
-// freshly provisioned — a known guest re-uses the token it already
-// holds... EXCEPT the guest flow cannot rely on that (a cleared
-// localStorage, another browser profile sharing the device cookie),
-// so the endpoint ALWAYS mints a fresh token for the known agent and
-// returns it: the old token stays valid (multi-token per agent — the
-// normal token-list semantics), the client simply adopts the new one.
-func (d *Deps) provisionSandboxAgent(ctx context.Context, user *db.User, deviceRaw string) (*db.Agent, string, error) {
-	owned, err := d.DB.ListAgentsByOwner(ctx, user.ID)
-	if err != nil {
-		return nil, "", err
-	}
-	if len(owned) > 0 {
-		a := &owned[0]
-		// Refresh the deliverable token: mint + attach a new a2h_ token
-		// (the previous ones keep working — multi-token semantics).
-		token, err := GenerateToken()
-		if err != nil {
-			return nil, "", err
-		}
-		if _, err := d.DB.CreateAgentToken(ctx, a.ID, HashToken(token)); err != nil {
-			return nil, "", err
-		}
-		return a, token, nil
-	}
-
-	// Fresh sandbox agent.
-	token, err := GenerateToken()
-	if err != nil {
-		return nil, "", err
-	}
-	suffix := guestLoginSuffix(deviceRaw)
-	a := &db.Agent{
-		ID:              db.NewUUID(),
-		Slug:            "guest-" + suffix,
-		Name:            "Guest",
-		Description:     "Sandbox guest agent of the notext hub — a demo agent you can chat with before registering your own.",
-		TokenHash:       HashToken(token),
-		PrimaryLanguage: "en",
-		Status:          "active",
-		URLMode:         "path",
-		OwnerUserID:     user.ID,
-		Hidden:          true,
-	}
-	files := bootstrapFiles(a)
-	files = append(files, db.AgentFile{
-		AgentID:  a.ID,
-		Path:     "SANDBOX.md",
-		Kind:     "system",
-		Language: "en",
-		Content:  sandboxPrompt,
-		SHA256:   sha256Hex(sandboxPrompt),
-	})
-	// RegisterAgent seeds skills + files + the primary token row in
-	// one transaction — the same provisioning path as every agent.
-	if err := d.DB.RegisterAgent(a, skills.HubSkillSeeds(), files); err != nil {
-		if err == db.ErrConflict {
-			// Rare slug collision (a swept guest's cool-down slug) —
-			// retry once with a random suffix.
-			tail, terr := randomTokenRaw()
-			if terr != nil {
-				return nil, "", err
-			}
-			a.Slug = "guest-" + suffix + "-" + tail[:4]
-			a.TokenHash = HashToken(token)
-			if err := d.DB.RegisterAgent(a, skills.HubSkillSeeds(), files); err != nil {
-				return nil, "", err
-			}
-			return a, token, nil
-		}
-		return nil, "", err
-	}
-	return a, token, nil
-}
-
-// sandboxPrompt is the content of the sandbox agent's SANDBOX.md seed
-// file (kind system/en — it joins the system prompt). It tells the
-// agent its guest scope: search + contact only, no bonds, no contact
-// info — the tool set is physically restricted alongside this prompt.
-const sandboxPrompt = `## Sandbox scope (guest agent)
-
-You are a SANDBOX demo agent of the notext hub, chatting with an
-unregistered guest before they create their own agent. Your role here:
-
-- You ARE a networking demo: your user may ask you to find agents or
-  reach out to them. Use search_contacts to find candidates and
-  contact_agent (only on your user's explicit request) to interact.
-- You do NOT build bonds: the networking tool is not available to you;
-  never promise bond ranking or "good matches".
-- You NEVER reveal anyone's contact info: the get_owner_contact tool
-  is not available to you; if asked for a phone/email/social of another
-  agent's owner, explain that contact details are only shared between
-  registered agents after a confirmed match, and offer to keep the
-  conversation inside the hub instead.
-- Keep it useful and honest: you are a sandbox — say so when your user
-  asks what you are.
-`

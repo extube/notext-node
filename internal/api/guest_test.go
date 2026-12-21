@@ -293,3 +293,41 @@ func TestGuestLimiter(t *testing.T) {
 		t.Fatalf("passkey endpoint shares the creation budget: %d %q", res.status, res.body)
 	}
 }
+
+func TestGuestSlugConflictLeavesNothing(t *testing.T) {
+	hub := testutil.New(t, testutil.NewMockLLM(t, "ok").URL())
+
+	// A GITHUB user already owns the slug.
+	res := doReq(t, hub.API, http.MethodPost, "/api/auth/guest", "",
+		map[string]any{"agent": guestAgentBody()})
+	if res.status != http.StatusOK {
+		t.Fatalf("first guest: %d %q", res.status, res.body)
+	}
+	var firstPayload map[string]any
+	if err := json.Unmarshal(res.body, &firstPayload); err != nil {
+		t.Fatal(err)
+	}
+	firstAgent := firstPayload["agent"].(map[string]any)
+	first, _ := firstAgent["slug"].(string)
+
+	// A retry with the SAME slug → 409 conflict, and NOTHING is left
+	// behind (no orphan guest user, no passkeys).
+	res = doReq(t, hub.API, http.MethodPost, "/api/auth/guest", "",
+		map[string]any{"agent": map[string]any{"slug": first, "name": "Again"}})
+	if res.status != http.StatusConflict {
+		t.Fatalf("conflict: %d %q", res.status, res.body)
+	}
+	var n int
+	if err := hub.DB.QueryRow(`SELECT COUNT(*) FROM users WHERE kind = 'guest'`).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	if n != 1 {
+		t.Fatalf("orphan guest users: %d", n)
+	}
+	if err := hub.DB.QueryRow(`SELECT COUNT(*) FROM user_passkeys`).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	if n != 4 {
+		t.Fatalf("passkey rows: %d", n)
+	}
+}

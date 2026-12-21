@@ -163,6 +163,21 @@ func (d *Deps) guestCreate(w http.ResponseWriter, r *http.Request) {
 	if !d.rejectBadSlug(w, r, agentPayload.Slug) {
 		return
 	}
+	// The slug must be FREE before the user row exists: a late conflict
+	// would orphan the guest (a user with no agent and no passkeys —
+	// unusable and counted against the cap). The same 409 the register
+	// conflict produces.
+	var taken int
+	if err := d.DB.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM agents WHERE slug = ?`, agentPayload.Slug).Scan(&taken); err != nil {
+		slog.Error("api: guest slug probe failed", slog.Any("err", err))
+		writeErr(w, http.StatusInternalServerError, "internal", "guest login failed")
+		return
+	}
+	if taken > 0 {
+		writeErr(w, http.StatusConflict, "conflict", "slug already taken: "+agentPayload.Slug)
+		return
+	}
 	if !d.rejectBadRegistrationContacts(w, &agentPayload.Contacts) {
 		return
 	}

@@ -39,7 +39,8 @@ type Session struct {
 // User kinds.
 const (
 	UserKindGithub = "github"
-	UserKindDemo  = "demo"
+	UserKindDemo   = "demo"
+	UserKindGuest  = "guest" // full anonymous account, 4 passkeys (2026-12-21)
 )
 
 const userCols = `id, github_id, login, name, avatar_url, kind, created_at, consent_at, consent_policy_version`
@@ -319,4 +320,43 @@ ORDER BY a.slug`)
 		out = append(out, n)
 	}
 	return out, rows.Err()
+}
+
+// CreateUserPasskeys stores the sha256 hashes of a guest user's FOUR
+// passkeys (owner directive 2026-12-21 — the guest's only credentials;
+// plaintext is never at rest). One transaction — all four or none.
+func (d *DB) CreateUserPasskeys(ctx context.Context, userID string, hashes []string) error {
+	tx, err := d.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("db: passkeys tx: %w", err)
+	}
+	defer tx.Rollback()
+	for _, h := range hashes {
+		if _, err := tx.ExecContext(ctx,
+			`INSERT INTO user_passkeys (id, user_id, passkey_hash, created_at) VALUES (?, ?, ?, ?)`,
+			NewUUID(), userID, h, nowUTC()); err != nil {
+			return fmt.Errorf("db: passkey insert: %w", err)
+		}
+	}
+	return tx.Commit()
+}
+
+// FindUserByPasskeyHash resolves ONE passkey's sha256 hash to its user —
+// the passkey login (POST /api/auth/passkey). Any single passkey of the
+// four logs the user in.
+func (d *DB) FindUserByPasskeyHash(ctx context.Context, hash string) (*User, error) {
+	row := d.QueryRowContext(ctx,
+		`SELECT u.id, u.github_id, u.login, u.name, u.avatar_url, u.kind, u.created_at,
+u.consent_at, u.consent_policy_version
+FROM users u
+JOIN user_passkeys p ON p.user_id = u.id
+WHERE p.passkey_hash = ?`, hash)
+	u, err := scanUser(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, fmt.Errorf("db: passkey lookup: %w", err)
+	}
+	return u, nil
 }

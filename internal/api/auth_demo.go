@@ -44,7 +44,6 @@ import (
 	"hash/fnv"
 	"io"
 	"log/slog"
-	"net"
 	"net/http"
 	"strings"
 	"time"
@@ -82,18 +81,7 @@ func demoLoginSuffix(deviceRaw string) string {
 // (separate limiter instance — a demo flood cannot exhaust the
 // /api/auth budget).
 func (d *Deps) limitDemo(next http.HandlerFunc) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		key, _, err := net.SplitHostPort(r.RemoteAddr)
-		if err != nil {
-			key = r.RemoteAddr
-		}
-		if !d.demoLimiter.allow(key) {
-			w.Header().Set("Retry-After", "10")
-			writeErr(w, http.StatusTooManyRequests, "rate_limited", "too many demo attempts from this address")
-			return
-		}
-		next(w, r)
-	}
+	return d.limitBy(d.demoLimiter, "too many demo attempts from this address", next)
 }
 
 // demoLogin handles POST /api/auth/demo.

@@ -61,6 +61,22 @@ type Config struct {
 	// A2A_HUB_DEMO_IP_REFILL default 5m → ~12/IP/hour).
 	DemoIPBurst  float64
 	DemoIPRefill time.Duration
+	// GuestMaxUsers caps the number of live guest accounts (kind
+	// 'guest', A2A_HUB_GUEST_MAX_USERS, default 10000) — the FULL
+	// anonymous accounts of the passkey login (2026-12-21). The
+	// creation endpoint fails closed at the cap (503 guest_capacity).
+	GuestMaxUsers int
+	// GuestIPBurst / GuestIPRefill tune the guest-creation endpoint's
+	// dedicated IP limiter (A2A_HUB_GUEST_IP_BURST default 3 /
+	// A2A_HUB_GUEST_IP_REFILL default 5m → ~12/IP/hour).
+	GuestIPBurst  float64
+	GuestIPRefill time.Duration
+	// GuestLoginIPBurst / GuestLoginIPRefill tune the passkey-login
+	// endpoint's dedicated, stricter IP limiter — the brute-force
+	// guard (A2A_HUB_GUEST_LOGIN_IP_BURST default 10 /
+	// A2A_HUB_GUEST_LOGIN_IP_REFILL default 30s).
+	GuestLoginIPBurst  float64
+	GuestLoginIPRefill time.Duration
 	// PriceInputNano / PriceOutputNano are the LLM prices per token in
 	// nano-rubles (A2A_HUB_PRICE_INPUT_NANO / _OUTPUT_NANO; 8.4 ₽ per 1M
 	// tokens = 8_400 nano-₽/token). Change provider = change these two.
@@ -128,6 +144,9 @@ func Load() (*Config, error) {
 		DemoQuotaDailyNano: envInt64Or("A2A_HUB_DEMO_QUOTA_DAILY_NANO", -1), // <0 = compute (20% of the user quota, resolved below)
 		DemoMaxUsers:       envIntOr("A2A_HUB_DEMO_MAX_USERS", 1000),
 		DemoIPBurst:        float64(envIntOr("A2A_HUB_DEMO_IP_BURST", 3)),
+		GuestMaxUsers:      envIntOr("A2A_HUB_GUEST_MAX_USERS", 10000),
+		GuestIPBurst:       float64(envIntOr("A2A_HUB_GUEST_IP_BURST", 3)),
+		GuestLoginIPBurst:  float64(envIntOr("A2A_HUB_GUEST_LOGIN_IP_BURST", 10)),
 		PublicBaseURL:       strings.TrimRight(envOr("PUBLIC_BASE_URL", ""), "/"),
 		A2ABaseURL:          strings.TrimRight(envOr("A2A_HUB_A2A_BASE_URL", ""), "/"),
 		GHClientID:          envOr("A2A_HUB_GH_CLIENT_ID", ""),
@@ -153,6 +172,16 @@ func Load() (*Config, error) {
 		return nil, err
 	}
 	cfg.DemoIPRefill = demoRefill
+	guestRefill, err := parseTTL(envOr("A2A_HUB_GUEST_IP_REFILL", "5m"))
+	if err != nil {
+		return nil, err
+	}
+	cfg.GuestIPRefill = guestRefill
+	guestLoginRefill, err := parseTTL(envOr("A2A_HUB_GUEST_LOGIN_IP_REFILL", "30s"))
+	if err != nil {
+		return nil, err
+	}
+	cfg.GuestLoginIPRefill = guestLoginRefill
 	// Owner decision 2026-12-15: the demo budget is 20% of the
 	// registered user's daily limit unless explicitly overridden
 	// (a -1 sentinel means "not configured" → compute; an explicit 0

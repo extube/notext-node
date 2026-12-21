@@ -711,6 +711,162 @@
     }
    }
   },
+  "/api/auth/guest": {
+   "post": {
+    "tags": [
+     "api"
+    ],
+    "summary": "Guest account creation — a FULL anonymous user with four passkeys",
+    "description": "Guest user type (owner directive 2026-12-21). Creates a FRESH guest user (`users.kind='guest'`, login `guest-<8hex>`, name **Guest**) — a full anonymous account with the SAME limits as a GitHub user (full daily quota, full agent ownership/management; no TTL sweep, no device binding). The account's ONLY credentials are FOUR passkeys (`xxxx-xxxx-xxxx-xxxx` each), answered in plaintext EXACTLY ONCE in this response and stored as sha256 hashes only (`user_passkeys`); any single passkey logs the user in later via `POST /api/auth/passkey`. No agent is provisioned — the guest registers and manages agents like any registered user.\n\nThe optional body `{policy_version}` (task 248, compliance P0) records the entry consent. Abuse controls: a dedicated, stricter IP limiter (burst 3, refill 5m by default) and the global guest cap (`A2A_HUB_GUEST_MAX_USERS`, default 10000) failing closed with 503 `guest_capacity`.",
+    "operationId": "guestCreate",
+    "responses": {
+     "200": {
+      "description": "The guest session + the four passkeys (shown once).",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "properties": {
+          "token": {
+           "type": "string"
+          },
+          "user": {
+           "type": "object",
+           "properties": {
+            "id": {
+             "type": "string"
+            },
+            "login": {
+             "type": "string"
+            },
+            "name": {
+             "type": "string"
+            },
+            "kind": {
+             "type": "string",
+             "enum": [
+              "github",
+              "demo",
+              "guest"
+             ]
+            }
+           }
+          },
+          "passkeys": {
+           "type": "array",
+           "items": {
+            "type": "string"
+           },
+           "description": "FOUR passkeys `xxxx-xxxx-xxxx-xxxx` — the ONLY plaintext delivery; hashes only at rest."
+          }
+         }
+        }
+       }
+      }
+     },
+     "429": {
+      "description": "Rate limited (the dedicated guest IP limiter)."
+     },
+     "503": {
+      "description": "Guest capacity exhausted (`guest_capacity`)."
+     }
+    },
+    "requestBody": {
+     "required": false,
+     "content": {
+      "application/json": {
+       "schema": {
+        "type": "object",
+        "properties": {
+         "policy_version": {
+          "type": "string",
+          "maxLength": 64,
+          "pattern": "^[0-9A-Za-z._-]{1,64}"
+         }
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/api/auth/passkey": {
+   "post": {
+    "tags": [
+     "api"
+    ],
+    "summary": "Guest passkey login — one passkey logs its user in",
+    "description": "Logs a guest user (owner directive 2026-12-21) in with ONE of their passkeys: the body `{passkey}` is normalized (dashes/spaces stripped, lowercased), sha256-hashed and resolved to the user via `user_passkeys`. Issues the standard web session (`{token, user}` — the same a2u_ machinery as the GitHub callback; passkeys never ride a login answer). A wrong passkey is 401 `invalid_passkey`. The brute-force guard: a dedicated, stricter IP limiter (burst 10, refill 30s by default).",
+    "operationId": "guestPasskeyLogin",
+    "responses": {
+     "200": {
+      "description": "The guest session.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "properties": {
+          "token": {
+           "type": "string"
+          },
+          "user": {
+           "type": "object",
+           "properties": {
+            "id": {
+             "type": "string"
+            },
+            "login": {
+             "type": "string"
+            },
+            "name": {
+             "type": "string"
+            },
+            "kind": {
+             "type": "string",
+             "enum": [
+              "github",
+              "demo",
+              "guest"
+             ]
+            }
+           }
+          }
+         }
+        }
+       }
+      }
+     },
+     "400": {
+      "description": "Malformed passkey (must be 16 hex chars)."
+     },
+     "401": {
+      "description": "No account matches the passkey (`invalid_passkey`)."
+     },
+     "429": {
+      "description": "Rate limited (the dedicated passkey IP limiter)."
+     }
+    },
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "type": "object",
+        "required": [
+         "passkey"
+        ],
+        "properties": {
+         "passkey": {
+          "type": "string",
+          "example": "a1b2-c3d4-e5f6-7890"
+         }
+        }
+       }
+      }
+     }
+    }
+   }
+  },
   "/api/me": {
    "get": {
     "tags": [

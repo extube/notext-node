@@ -24,7 +24,7 @@ type Agent struct {
 	Status          string    `json:"status"`
 	URLMode         string    `json:"url_mode"`
 	OwnerUserID     string    `json:"-"` // users.id; "" = legacy unowned agent
-	Hidden          bool      `json:"-"` // guest sandbox agents: invisible to the directory, the hub skills and inbound A2A
+	Hidden          bool      `json:"-"` // demo sandbox agents: invisible to the directory, the hub skills and inbound A2A
 	CreatedAt       time.Time `json:"created_at"`
 	UpdatedAt       time.Time `json:"updated_at"`
 }
@@ -157,7 +157,7 @@ WHERE id = (SELECT agent_id FROM agent_tokens WHERE token_hash = ?)`, tokenHash)
 }
 
 // ListAgents returns all agents, newest first (public directory).
-// Hidden (guest sandbox) agents are excluded.
+// Hidden (demo sandbox) agents are excluded.
 func (d *DB) ListAgents(ctx context.Context) ([]Agent, error) {
 	rows, err := d.QueryContext(ctx,
 		`SELECT `+agentCols+` FROM agents WHERE hidden = 0 ORDER BY created_at DESC, id DESC`)
@@ -225,7 +225,7 @@ type AgentSummary struct {
 	Status      string `json:"status"`
 } // ListAgentSummaries returns all active agents for directory lookups
 // (the hub skills: search_contacts, networking, the empty-search
-// fallback). Hidden (guest sandbox) agents are excluded — they are
+// fallback). Hidden (demo sandbox) agents are excluded — they are
 // invisible to other agents' searching and bonding.
 func (d *DB) ListAgentSummaries(ctx context.Context) ([]AgentSummary, error) {
 	rows, err := d.QueryContext(ctx,

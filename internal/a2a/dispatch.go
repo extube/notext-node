@@ -403,7 +403,7 @@ func (d *Deps) llmOneShot(ctx context.Context, agent *db.Agent, task *db.Task, i
 		return "", &Error{Code: codeInternalError, Message: "prompt assembly failed"}
 	}
 	quota := chat.Quota{DB: d.DB, DailyNano: d.Cfg.QuotaDailyNano,
-		GuestDailyNano: d.Cfg.GuestQuotaDailyNano,
+		DemoDailyNano: d.Cfg.DemoQuotaDailyNano,
 		PriceInputNano: d.Cfg.PriceInputNano, PriceOutputNano: d.Cfg.PriceOutputNano}
 	blocked, usageSink := quota.Gate(ctx, agent.ID, agent.Hidden)
 	if blocked {
@@ -532,7 +532,7 @@ func (d *Deps) runAskLoop(ctx context.Context, agent *db.Agent, task *db.Task, q
 	cc := skills.NewCallContext(agent.ID, agent.Slug, task.ContextID, true)
 
 	quota := chat.Quota{DB: d.DB, DailyNano: d.Cfg.QuotaDailyNano,
-		GuestDailyNano: d.Cfg.GuestQuotaDailyNano,
+		DemoDailyNano: d.Cfg.DemoQuotaDailyNano,
 		PriceInputNano: d.Cfg.PriceInputNano, PriceOutputNano: d.Cfg.PriceOutputNano}
 	blocked, usageSink := quota.Gate(ctx, agent.ID, agent.Hidden)
 	if blocked {
@@ -738,7 +738,7 @@ func (d *Deps) hostedReply(ctx context.Context, agent *db.Agent, task *db.Task, 
 	// §QUOTA: the RECEIVING agent pays for inbound A2A generations —
 	// per-agent meter (2026-12-15 restructure) + pre-check.
 	quota := chat.Quota{DB: d.DB, DailyNano: d.Cfg.QuotaDailyNano,
-		GuestDailyNano: d.Cfg.GuestQuotaDailyNano,
+		DemoDailyNano: d.Cfg.DemoQuotaDailyNano,
 		PriceInputNano: d.Cfg.PriceInputNano, PriceOutputNano: d.Cfg.PriceOutputNano}
 	blocked, usageSink := quota.Gate(ctx, agent.ID, agent.Hidden)
 	if blocked {
@@ -801,14 +801,14 @@ func (d *Deps) hostedReply(ctx context.Context, agent *db.Agent, task *db.Task, 
 }
 
 // hostTools composes the tool set of an inbound hosted reply: the full
-// hub skill set; a guest sandbox (hidden) agent is restricted to
+// hub skill set; a demo sandbox (hidden) agent is restricted to
 // search_contacts + contact_agent — networking and get_owner_contact
 // are physically absent from every turn (owner directive 2026-12-15;
 // carried over from the removed /api chat surface).
 func hostTools(agent *db.Agent) []llm.Tool {
 	tools := skills.Definitions()
 	if agent.Hidden {
-		tools = chat.GuestTools(tools)
+		tools = chat.DemoTools(tools)
 	}
 	return tools
 }

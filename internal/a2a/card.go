@@ -124,7 +124,7 @@ func (d *Deps) serveTenantCard(w http.ResponseWriter, r *http.Request, extended 
 	slug := r.PathValue("slug")
 	agent, err := d.DB.GetAgentBySlug(r.Context(), slug)
 	if err == db.ErrNotFound || (err == nil && agent.Hidden) {
-		// Hidden (guest sandbox) agents are invisible: their card is a
+		// Hidden (demo sandbox) agents are invisible: their card is a
 		// clean 404 — the slug's existence is not even confirmed.
 		httpError(w, http.StatusNotFound, "unknown agent: "+slug)
 		return
@@ -214,11 +214,11 @@ func cardSkills(rows []db.AgentSkill, extended bool) []Skill {
 
 // resolveAgent returns the agent for a tenant slug, mapping errors to
 // HTTP/JSON-RPC failures. suspended agents yield "rejected". Hidden
-// (guest sandbox) agents are unreachable inbound — no other agent can
-// message, search, bond with or even confirm the existence of a guest
+// (demo sandbox) agents are unreachable inbound — no other agent can
+// message, search, bond with or even confirm the existence of a demo
 // agent (owner directive 2026-12-15) — with ONE exception (owner
-// directive 2026-12-19, the A2A-only chat migration): the guest's OWN
-// a2h_ token unlocks its own tenant, so the guest chats with its
+// directive 2026-12-19, the A2A-only chat migration): the demo's OWN
+// a2h_ token unlocks its own tenant, so the demo chats with its
 // sandbox agent through the ask skill like any other agent. Everyone
 // else still gets a clean not_found.
 func (d *Deps) resolveAgent(ctx context.Context, slug string, r *http.Request) (*db.Agent, *Error) {
@@ -235,7 +235,7 @@ func (d *Deps) resolveAgent(ctx context.Context, slug string, r *http.Request) (
 	if agent.Hidden {
 		if r != nil {
 			if caller, rpcErr := d.rpcAuth(r); rpcErr == nil && caller.ID == agent.ID {
-				return agent, nil // self-auth: the guest's own token
+				return agent, nil // self-auth: the demo's own token
 			}
 		}
 		return nil, &Error{Code: codeAgentNotFound, Message: "unknown agent: " + slug}

@@ -1,7 +1,7 @@
 // Consent persistence (task 248 — compliance P0, owner directive
 // 2026-12-17): the entry consent recorded from the account-creating
 // requests — the GitHub callback (the version riding the signed OAuth
-// state), the dev-login body, the guest POST body — plus the session
+// state), the dev-login body, the demo POST body — plus the session
 // endpoint POST /api/me/consent and the /api/me exposure. A login
 // WITHOUT a consent payload never touches an existing record.
 package api_test
@@ -141,33 +141,33 @@ func TestDevLoginConsent(t *testing.T) {
 	}
 }
 
-func TestGuestConsent(t *testing.T) {
+func TestDemoConsent(t *testing.T) {
 	hub := testutil.New(t, testutil.NewMockLLM(t, "ok").URL())
 
-	// The guest POST with the gate's payload records the consent.
-	res := doReq(t, hub.API, http.MethodPost, "/api/auth/guest", "notext_guest=dev1", map[string]any{"policy_version": "1"})
+	// The demo POST with the gate's payload records the consent.
+	res := doReq(t, hub.API, http.MethodPost, "/api/auth/demo", "notext_demo=dev1", map[string]any{"policy_version": "1"})
 	if res.status != http.StatusOK {
-		t.Fatalf("guest login: %d %q", res.status, res.body)
+		t.Fatalf("demo login: %d %q", res.status, res.body)
 	}
 	m := obj(t, res)
 	user := m["user"].(map[string]any)
 	if v, _ := user["consent_policy_version"].(string); v != "1" {
-		t.Fatalf("guest consent version: %v", user["consent_policy_version"])
+		t.Fatalf("demo consent version: %v", user["consent_policy_version"])
 	}
 	// The known device re-enters the SAME user WITHOUT a payload — the
 	// record stays.
-	res = doReq(t, hub.API, http.MethodPost, "/api/auth/guest", "notext_guest=dev1", nil)
+	res = doReq(t, hub.API, http.MethodPost, "/api/auth/demo", "notext_demo=dev1", nil)
 	if res.status != http.StatusOK {
-		t.Fatalf("guest re-login: %d %q", res.status, res.body)
+		t.Fatalf("demo re-login: %d %q", res.status, res.body)
 	}
 	m = obj(t, res)
 	user = m["user"].(map[string]any)
 	if v, _ := user["consent_policy_version"].(string); v != "1" {
-		t.Fatalf("guest consent must survive a payloadless re-entry: %v", user["consent_policy_version"])
+		t.Fatalf("demo consent must survive a payloadless re-entry: %v", user["consent_policy_version"])
 	}
 
 	// A malformed version is rejected BEFORE any row is created.
-	res = doReq(t, hub.API, http.MethodPost, "/api/auth/guest", "notext_guest=dev2", map[string]any{"policy_version": "bad version with spaces"})
+	res = doReq(t, hub.API, http.MethodPost, "/api/auth/demo", "notext_demo=dev2", map[string]any{"policy_version": "bad version with spaces"})
 	if res.status != http.StatusBadRequest {
 		t.Fatalf("bad version: %d %q", res.status, res.body)
 	}

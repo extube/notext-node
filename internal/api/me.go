@@ -17,7 +17,7 @@ import (
 )
 
 // userSummary is the public shape of the logged-in person. kind lets
-// the front-end branch guest UI states ('github' | 'guest'). The
+// the front-end branch demo UI states ('github' | 'demo'). The
 // consent fields (task 248, compliance P0) let clients re-prompt when
 // the policy version changes — null until a consent payload arrived.
 type userSummary struct {
@@ -71,30 +71,30 @@ func (d *Deps) requireUser(w http.ResponseWriter, r *http.Request) *db.User {
 	return user
 }
 
-// rejectGuest denies a management operation to a guest session
-// (owner directive 2026-12-15): guests own exactly one hidden sandbox
+// rejectDemo denies a management operation to a demo session
+// (owner directive 2026-12-15): demos own exactly one hidden sandbox
 // agent and chat with it — every management surface is 403. Returns
-// true (and writes the response) when the user IS a guest.
-func (d *Deps) rejectGuest(w http.ResponseWriter, user *db.User) bool {
-	if user != nil && user.Kind == db.UserKindGuest {
+// true (and writes the response) when the user IS a demo.
+func (d *Deps) rejectDemo(w http.ResponseWriter, user *db.User) bool {
+	if user != nil && user.Kind == db.UserKindDemo {
 		writeErr(w, http.StatusForbidden, "forbidden",
-			"guest accounts cannot manage agents — sign in with GitHub for a real account")
+			"demo accounts cannot manage agents — sign in with GitHub for a real account")
 		return true
 	}
 	return false
 }
 
 // ownedAgent loads the path {id} agent and checks it belongs to the
-// session user. 404 on mismatch — ownership is not leaked. Guest
+// session user. 404 on mismatch — ownership is not leaked. Demo
 // sessions are rejected here (403): every handler that resolves an
 // owned agent is a management surface (owner directive 2026-12-15 —
-// guests only chat with their sandbox agent's own a2h_ token).
+// demos only chat with their sandbox agent's own a2h_ token).
 func (d *Deps) ownedAgent(w http.ResponseWriter, r *http.Request) *db.Agent {
 	user := d.requireUser(w, r)
 	if user == nil {
 		return nil
 	}
-	if d.rejectGuest(w, user) {
+	if d.rejectDemo(w, user) {
 		return nil
 	}
 	agent, err := d.DB.GetAgentByID(r.Context(), r.PathValue("id"))
@@ -111,7 +111,7 @@ func (d *Deps) ownedAgent(w http.ResponseWriter, r *http.Request) *db.Agent {
 // source of truth — slugs move through deleted_slugs), then the
 // sessions + usage rows + the users row. 204; subsequent authenticated
 // calls 401. 400 without the exact confirm body (accidental triggers).
-// Works for both kinds: 'github' and 'guest' (guests deleted outright).
+// Works for both kinds: 'github' and 'demo' (demos deleted outright).
 func (d *Deps) deleteMe(w http.ResponseWriter, r *http.Request) {
 	user := d.requireUser(w, r)
 	if user == nil {
@@ -224,7 +224,7 @@ func (d *Deps) getMe(w http.ResponseWriter, r *http.Request) {
 		// §QUOTA: the TODAY usage + the daily budget — the chat
 		// header's burned-limit progress bar. nil when the quota is
 		// disabled (the front-end hides the bar). Per-agent meter
-		// (2026-12-15): the sum over the user's owned agents; a guest
+		// (2026-12-15): the sum over the user's owned agents; a demo
 		// reads their sandbox agent's 20% budget.
 		"usage": d.todayUsage(r.Context(), user),
 	})
@@ -233,13 +233,13 @@ func (d *Deps) getMe(w http.ResponseWriter, r *http.Request) {
 // todayUsage builds the quota usage block of GET /api/me (nil when the
 // quota is disabled or the meter read fails — best-effort, the payload
 // never blocks). Per-agent meter (2026-12-15): the tokens are summed
-// over the user's owned agents; the budget is the guest budget when
-// the user is a guest.
+// over the user's owned agents; the budget is the demo budget when
+// the user is a demo.
 func (d *Deps) todayUsage(ctx context.Context, user *db.User) map[string]any {
-	guest := user.Kind == db.UserKindGuest
+	demo := user.Kind == db.UserKindDemo
 	limit := d.Cfg.QuotaDailyNano
-	if guest {
-		limit = d.Cfg.GuestQuotaDailyNano
+	if demo {
+		limit = d.Cfg.DemoQuotaDailyNano
 	}
 	if limit <= 0 {
 		return nil
@@ -393,7 +393,7 @@ func (d *Deps) registerMyAgent(w http.ResponseWriter, r *http.Request) {
 	if user == nil {
 		return
 	}
-	if d.rejectGuest(w, user) {
+	if d.rejectDemo(w, user) {
 		return
 	}
 	// The one-agent-per-person rule.

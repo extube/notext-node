@@ -1,8 +1,8 @@
-// Guest mode (owner directive 2026-12-15): the auth flow + device
+// Demo mode (owner directive 2026-12-15): the auth flow + device
 // binding, the management 403s, chatting through the sandbox agent's
-// own a2h_ token, the guest tool restriction, the invisibility
+// own a2h_ token, the demo tool restriction, the invisibility
 // surface (directory / card / page / A2A / interaction graph), the
-// global guest cap and the lazy TTL sweep.
+// global demo cap and the lazy TTL sweep.
 package api_test
 
 import (
@@ -19,9 +19,9 @@ import (
 	"a2ahub/internal/testutil"
 )
 
-// rpcAuthedGuest posts an authenticated JSON-RPC request to the A2A
-// router (helper for the guest A2A-chat tests).
-func rpcAuthedGuest(t *testing.T, hub *testutil.Hub, slug, token string, body any) (int, map[string]any) {
+// rpcAuthedDemo posts an authenticated JSON-RPC request to the A2A
+// router (helper for the demo A2A-chat tests).
+func rpcAuthedDemo(t *testing.T, hub *testutil.Hub, slug, token string, body any) (int, map[string]any) {
 	t.Helper()
 	b, err := json.Marshal(body)
 	if err != nil {
@@ -36,26 +36,26 @@ func rpcAuthedGuest(t *testing.T, hub *testutil.Hub, slug, token string, body an
 	return w.Code, m
 }
 
-// guestLogin POSTs the guest endpoint and returns the parsed payload.
-// deviceCookie: the `notext_guest=…` cookie value ("" = fresh device).
-func guestLogin(t *testing.T, h http.Handler, deviceCookie string) map[string]any {
+// demoLogin POSTs the demo endpoint and returns the parsed payload.
+// deviceCookie: the `notext_demo=…` cookie value ("" = fresh device).
+func demoLogin(t *testing.T, h http.Handler, deviceCookie string) map[string]any {
 	t.Helper()
-	res := doReq(t, h, http.MethodPost, "/api/auth/guest", deviceCookie, nil)
+	res := doReq(t, h, http.MethodPost, "/api/auth/demo", deviceCookie, nil)
 	if res.status != http.StatusOK {
-		t.Fatalf("guest login: %d %q", res.status, res.body)
+		t.Fatalf("demo login: %d %q", res.status, res.body)
 	}
 	var m map[string]any
 	if err := json.Unmarshal([]byte(res.body), &m); err != nil {
-		t.Fatalf("guest payload: %q", res.body)
+		t.Fatalf("demo payload: %q", res.body)
 	}
 	return m
 }
 
-func TestGuestLoginFlow(t *testing.T) {
+func TestDemoLoginFlow(t *testing.T) {
 	hub := testutil.New(t, testutil.NewMockLLM(t, "ok").URL())
 
-	// First visit: device A → a fresh guest.
-	m := guestLogin(t, hub.API, "notext_guest=devicetoken1")
+	// First visit: device A → a fresh demo.
+	m := demoLogin(t, hub.API, "notext_demo=devicetoken1")
 	if m["token"].(string)[:4] != "a2u_" {
 		t.Fatalf("session token shape: %v", m["token"])
 	}
@@ -65,13 +65,13 @@ func TestGuestLoginFlow(t *testing.T) {
 	}
 	user, _ := m["user"].(map[string]any)
 	agent, _ := m["agent"].(map[string]any)
-	if user["kind"] != "guest" {
+	if user["kind"] != "demo" {
 		t.Fatalf("user kind: %v", user["kind"])
 	}
-	if agent["name"] != "Guest" {
+	if agent["name"] != "Demo" {
 		t.Fatalf("sandbox agent name: %v", agent["name"])
 	}
-	if slug, _ := agent["slug"].(string); !strings.HasPrefix(slug, "guest-") {
+	if slug, _ := agent["slug"].(string); !strings.HasPrefix(slug, "demo-") {
 		t.Fatalf("sandbox slug: %v", slug)
 	}
 	firstUser, firstAgent := user["id"].(string), agent["id"].(string)
@@ -79,7 +79,7 @@ func TestGuestLoginFlow(t *testing.T) {
 	// Second visit WITH THE SAME device cookie → the SAME user + agent
 	// (the multi-session block: no new rows), a fresh deliverable
 	// token.
-	m2 := guestLogin(t, hub.API, "notext_guest=devicetoken1")
+	m2 := demoLogin(t, hub.API, "notext_demo=devicetoken1")
 	user2, _ := m2["user"].(map[string]any)
 	agent2, _ := m2["agent"].(map[string]any)
 	if user2["id"] != firstUser {
@@ -89,71 +89,71 @@ func TestGuestLoginFlow(t *testing.T) {
 		t.Fatalf("sandbox agent drifted: %v vs %v", agent2["id"], firstAgent)
 	}
 
-	// A different device → a different guest user.
-	m3 := guestLogin(t, hub.API, "notext_guest=devicetoken2")
+	// A different device → a different demo user.
+	m3 := demoLogin(t, hub.API, "notext_demo=devicetoken2")
 	user3, _ := m3["user"].(map[string]any)
 	if user3["id"] == firstUser {
-		t.Fatalf("a second device must be its own guest user")
+		t.Fatalf("a second device must be its own demo user")
 	}
 }
 
-// TestGuestManagement403 — guests own exactly one sandbox agent and
+// TestDemoManagement403 — demos own exactly one sandbox agent and
 // chat with it; every management surface is 403.
-func TestGuestManagement403(t *testing.T) {
+func TestDemoManagement403(t *testing.T) {
 	hub := testutil.New(t, testutil.NewMockLLM(t, "ok").URL())
-	m := guestLogin(t, hub.API, "")
+	m := demoLogin(t, hub.API, "")
 	cookie := "notext_session=" + m["token"].(string)
 	agent, _ := m["agent"].(map[string]any)
 	agentID, _ := agent["id"].(string)
 
-	// GET /api/me works and carries kind=guest.
+	// GET /api/me works and carries kind=demo.
 	res := doReq(t, hub.API, http.MethodGet, "/api/me", cookie, nil)
 	if res.status != http.StatusOK {
-		t.Fatalf("guest /api/me: %d %q", res.status, res.body)
+		t.Fatalf("demo /api/me: %d %q", res.status, res.body)
 	}
 	me := obj(t, res)
-	if u, _ := me["user"].(map[string]any); u["kind"] != "guest" {
+	if u, _ := me["user"].(map[string]any); u["kind"] != "demo" {
 		t.Fatalf("me kind: %v", me["user"])
 	}
 
 	// Register a second agent → 403.
 	if res := doReq(t, hub.API, http.MethodPost, "/api/me/agents", cookie, map[string]any{"slug": "nope"}); res.status != http.StatusForbidden {
-		t.Errorf("guest register agent: %d, want 403", res.status)
+		t.Errorf("demo register agent: %d, want 403", res.status)
 	}
 	// Delete the sandbox agent → 403.
 	if res := doReq(t, hub.API, http.MethodDelete, "/api/me/agents/"+agentID, cookie, nil); res.status != http.StatusForbidden {
-		t.Errorf("guest delete agent: %d, want 403", res.status)
+		t.Errorf("demo delete agent: %d, want 403", res.status)
 	}
 	// Token lifecycle → 403.
 	if res := doReq(t, hub.API, http.MethodPost, "/api/me/agents/"+agentID+"/token/renew", cookie, nil); res.status != http.StatusForbidden {
-		t.Errorf("guest token renew: %d, want 403", res.status)
+		t.Errorf("demo token renew: %d, want 403", res.status)
 	}
 	if res := doReq(t, hub.API, http.MethodPost, "/api/me/agents/"+agentID+"/tokens", cookie, nil); res.status != http.StatusForbidden {
-		t.Errorf("guest token create: %d, want 403", res.status)
+		t.Errorf("demo token create: %d, want 403", res.status)
 	}
 	// Contacts CRUD → 403.
 	if res := doReq(t, hub.API, http.MethodGet, "/api/me/agents/"+agentID+"/contacts", cookie, nil); res.status != http.StatusForbidden {
-		t.Errorf("guest contacts list: %d, want 403", res.status)
+		t.Errorf("demo contacts list: %d, want 403", res.status)
 	}
 	if res := doReq(t, hub.API, http.MethodPost, "/api/me/agents/"+agentID+"/contacts", cookie, map[string]any{"kind": "email", "value": "x@y.z"}); res.status != http.StatusForbidden {
-		t.Errorf("guest contacts create: %d, want 403", res.status)
+		t.Errorf("demo contacts create: %d, want 403", res.status)
 	}
 }
 
-// TestGuestChatViaAgentToken — the guest dialog rides the A2A surface
+// TestDemoChatViaAgentToken — the demo dialog rides the A2A surface
 // (2026-12-19: the /api chat endpoints are removed): the sandbox
 // agent's own a2h_ token drives the private ask skill.
-func TestGuestChatViaAgentToken(t *testing.T) {
+func TestDemoChatViaAgentToken(t *testing.T) {
 	hub := testutil.New(t, testutil.NewMockLLM(t, "sandbox reply").URL())
-	m := guestLogin(t, hub.API, "")
+	m := demoLogin(t, hub.API, "")
 	agentToken, _ := m["agent_token"].(string)
 	agent, _ := m["agent"].(map[string]any)
 	agentID, _ := agent["id"].(string)
 	slug, _ := agent["slug"].(string)
 
-	// The guest token satisfies the private-skill gate on the A2A
-	// surface (a guest token is a normal a2h_ token).
-	code, resp := rpcAuthedGuest(t, hub, slug, agentToken, map[string]any{
+	// The demo token satisfies the private-skill gate on the A2A
+	// surface (a demo token is a normal a2h_ token).
+	code, resp := rpcAuthedDemo(t, hub, slug, agentToken, map[string]any{
 		"jsonrpc": "2.0", "id": 1, "method": "message/send",
 		"params": map[string]any{"message": map[string]any{
 			"role":     "agent",
@@ -162,16 +162,16 @@ func TestGuestChatViaAgentToken(t *testing.T) {
 		}},
 	})
 	if code != http.StatusOK || resp["error"] != nil {
-		t.Fatalf("guest ask send: %d %v", code, resp["error"])
+		t.Fatalf("demo ask send: %d %v", code, resp["error"])
 	}
 	task := resp["result"].(map[string]any)
 	if task["status"].(map[string]any)["state"] != "completed" {
-		t.Fatalf("guest task state: %v", task["status"])
+		t.Fatalf("demo task state: %v", task["status"])
 	}
 	history := task["history"].([]any)
 	last := history[len(history)-1].(map[string]any)
 	if text := last["parts"].([]any)[0].(map[string]any)["text"].(string); text != "sandbox reply" {
-		t.Errorf("guest reply: %q", text)
+		t.Errorf("demo reply: %q", text)
 	}
 	// The sandbox agent persisted the exchange in its task store.
 	tasks, err := hub.DB.ListTasks(context.Background(), agentID, db.TaskFilter{PageSize: 10})
@@ -179,21 +179,21 @@ func TestGuestChatViaAgentToken(t *testing.T) {
 		t.Fatal(err)
 	}
 	if len(tasks) == 0 {
-		t.Errorf("guest ask task not persisted")
+		t.Errorf("demo ask task not persisted")
 	}
 }
 
-// TestGuestToolRestriction — the guest sandbox agent's turns physically
+// TestDemoToolRestriction — the demo sandbox agent's turns physically
 // offer ONLY search_contacts + contact_agent (carried over from the
 // removed /api chat surface into the A2A hosted-reply loop).
-func TestGuestToolRestriction(t *testing.T) {
+func TestDemoToolRestriction(t *testing.T) {
 	mock := testutil.NewMockLLM(t, "sandbox reply")
 	hub := testutil.New(t, mock.URL())
-	m := guestLogin(t, hub.API, "")
+	m := demoLogin(t, hub.API, "")
 	agent, _ := m["agent"].(map[string]any)
 	slug, _ := agent["slug"].(string)
 
-	code, resp := rpcAuthedGuest(t, hub, slug, m["agent_token"].(string), map[string]any{
+	code, resp := rpcAuthedDemo(t, hub, slug, m["agent_token"].(string), map[string]any{
 		"jsonrpc": "2.0", "id": 1, "method": "message/send",
 		"params": map[string]any{"message": map[string]any{
 			"role":  "agent",
@@ -201,7 +201,7 @@ func TestGuestToolRestriction(t *testing.T) {
 		}},
 	})
 	if code != http.StatusOK || resp["error"] != nil {
-		t.Fatalf("guest message send: %d %v", code, resp["error"])
+		t.Fatalf("demo message send: %d %v", code, resp["error"])
 	}
 	// Inspect the FIRST chat/completions request the engine sent.
 	var req struct {
@@ -219,20 +219,20 @@ func TestGuestToolRestriction(t *testing.T) {
 		names[tool.Function.Name] = true
 	}
 	if !names["search_contacts"] || !names["contact_agent"] {
-		t.Errorf("guest tools must include search_contacts + contact_agent: %v", names)
+		t.Errorf("demo tools must include search_contacts + contact_agent: %v", names)
 	}
 	if names["networking"] || names["get_owner_contact"] {
-		t.Errorf("guest tools must NOT include networking/get_owner_contact: %v", names)
+		t.Errorf("demo tools must NOT include networking/get_owner_contact: %v", names)
 	}
 }
 
-// TestGuestAgentInvisible — the sandbox agent is excluded from the
+// TestDemoAgentInvisible — the sandbox agent is excluded from the
 // public directory, the Agent Card, the human page, inbound A2A and
 // the interaction graph.
-func TestGuestAgentInvisible(t *testing.T) {
+func TestDemoAgentInvisible(t *testing.T) {
 	mock := testutil.NewMockLLM(t, "ok")
 	hub := testutil.New(t, mock.URL())
-	m := guestLogin(t, hub.API, "")
+	m := demoLogin(t, hub.API, "")
 	agent, _ := m["agent"].(map[string]any)
 	slug, _ := agent["slug"].(string)
 
@@ -243,19 +243,19 @@ func TestGuestAgentInvisible(t *testing.T) {
 	for _, a := range agents {
 		am, _ := a.(map[string]any)
 		if am["slug"] == slug {
-			t.Fatalf("guest agent leaked into the directory: %v", slug)
+			t.Fatalf("demo agent leaked into the directory: %v", slug)
 		}
 	}
 
 	// The Agent Card is a 404.
 	cardRes := doReq(t, hub.A2A, http.MethodGet, "/a2a/"+slug+"/.well-known/agent-card.json", "", nil)
 	if cardRes.status != http.StatusNotFound {
-		t.Errorf("guest agent card: %d, want 404", cardRes.status)
+		t.Errorf("demo agent card: %d, want 404", cardRes.status)
 	}
 	// The human page is a 404.
 	pageRes := doReq(t, hub.A2A, http.MethodGet, "/a2a/"+slug+"/", "", nil)
 	if pageRes.status != http.StatusNotFound {
-		t.Errorf("guest agent page: %d, want 404", pageRes.status)
+		t.Errorf("demo agent page: %d, want 404", pageRes.status)
 	}
 	// Inbound A2A messaging is not_found.
 	body := map[string]any{
@@ -274,49 +274,49 @@ func TestGuestAgentInvisible(t *testing.T) {
 		t.Fatalf("stats/interactions: %d %q", graph.status, graph.body)
 	}
 	if strings.Contains(string(graph.body), slug) {
-		t.Errorf("guest agent leaked into the interaction graph: %q", slug)
+		t.Errorf("demo agent leaked into the interaction graph: %q", slug)
 	}
 }
 
-// TestGuestCap — the global guest cap fails closed (503) for new
+// TestDemoCap — the global demo cap fails closed (503) for new
 // devices; known devices always pass through.
-func TestGuestCap(t *testing.T) {
+func TestDemoCap(t *testing.T) {
 	hub := testutil.New(t, testutil.NewMockLLM(t, "ok").URL())
-	hub.Cfg.GuestMaxUsers = 1
+	hub.Cfg.DemoMaxUsers = 1
 
 	// Device A enters (a KNOWN device skips the cap check) and
 	// consumes the one slot.
-	guestLogin(t, hub.API, "notext_guest=deviceA")
+	demoLogin(t, hub.API, "notext_demo=deviceA")
 
-	// Device B is a NEW device at the cap → 503 guest_capacity.
-	res := doReq(t, hub.API, http.MethodPost, "/api/auth/guest", "notext_guest=deviceB", nil)
+	// Device B is a NEW device at the cap → 503 demo_capacity.
+	res := doReq(t, hub.API, http.MethodPost, "/api/auth/demo", "notext_demo=deviceB", nil)
 	if res.status != http.StatusServiceUnavailable {
 		t.Fatalf("second device at the cap: %d %q, want 503", res.status, res.body)
 	}
-	if !strings.Contains(string(res.body), "guest_capacity") {
+	if !strings.Contains(string(res.body), "demo_capacity") {
 		t.Errorf("cap error body: %q", res.body)
 	}
-	// Device A still gets in (binding, not a new guest).
-	if res := doReq(t, hub.API, http.MethodPost, "/api/auth/guest", "notext_guest=deviceA", nil); res.status != http.StatusOK {
+	// Device A still gets in (binding, not a new demo).
+	if res := doReq(t, hub.API, http.MethodPost, "/api/auth/demo", "notext_demo=deviceA", nil); res.status != http.StatusOK {
 		t.Fatalf("known device at the cap: %d %q", res.status, res.body)
 	}
 }
 
-// TestGuestTTLSweep — a guest older than the TTL is purged (with its
+// TestDemoTTLSweep — a demo older than the TTL is purged (with its
 // sandbox agent, tasks and sessions) by the lazy sweep inside the
-// guest-auth call.
-func TestGuestTTLSweep(t *testing.T) {
+// demo-auth call.
+func TestDemoTTLSweep(t *testing.T) {
 	hub := testutil.New(t, testutil.NewMockLLM(t, "ok").URL())
-	m := guestLogin(t, hub.API, "")
+	m := demoLogin(t, hub.API, "")
 	firstUser, _ := m["user"].(map[string]any)
 	firstAgent, _ := m["agent"].(map[string]any)
 
-	// Everything the guest left behind: an ask task via the agent
+	// Everything the demo left behind: an ask task via the agent
 	// token.
 	agentToken, _ := m["agent_token"].(string)
 	agentID, _ := firstAgent["id"].(string)
 	slug, _ := firstAgent["slug"].(string)
-	code, resp := rpcAuthedGuest(t, hub, slug, agentToken, map[string]any{
+	code, resp := rpcAuthedDemo(t, hub, slug, agentToken, map[string]any{
 		"jsonrpc": "2.0", "id": 1, "method": "message/send",
 		"params": map[string]any{"message": map[string]any{
 			"role":     "agent",
@@ -325,27 +325,27 @@ func TestGuestTTLSweep(t *testing.T) {
 		}},
 	})
 	if code != http.StatusOK || resp["error"] != nil {
-		t.Fatalf("guest ask task create: %d %v", code, resp["error"])
+		t.Fatalf("demo ask task create: %d %v", code, resp["error"])
 	}
 
-	// Shrink the TTL so the guest is already expired.
-	hub.Cfg.GuestTTL = -time.Hour
+	// Shrink the TTL so the demo is already expired.
+	hub.Cfg.DemoTTL = -time.Hour
 
-	// Another guest-auth call runs the sweep.
-	m2 := guestLogin(t, hub.API, "notext_guest=otherdevice")
+	// Another demo-auth call runs the sweep.
+	m2 := demoLogin(t, hub.API, "notext_demo=otherdevice")
 	user2, _ := m2["user"].(map[string]any)
 	if user2["id"] == firstUser["id"] {
-		t.Fatalf("the swept guest must not return")
+		t.Fatalf("the swept demo must not return")
 	}
 	// The old user and its agent are gone.
-	n, err := hub.DB.CountUsersByKind(context.Background(), "guest")
+	n, err := hub.DB.CountUsersByKind(context.Background(), "demo")
 	if err != nil {
 		t.Fatal(err)
 	}
 	if n != 1 {
-		t.Fatalf("guest users after the sweep: %d, want 1", n)
+		t.Fatalf("demo users after the sweep: %d, want 1", n)
 	}
 	if _, err := hub.DB.GetAgentByID(context.Background(), agentID); err == nil {
-		t.Fatalf("the swept guest's sandbox agent survived")
+		t.Fatalf("the swept demo's sandbox agent survived")
 	}
 }

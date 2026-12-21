@@ -10,8 +10,8 @@ import (
 	"time"
 )
 
-// User is one authenticated person (GitHub identity, or a guest —
-// kind 'guest', owner directive 2026-12-15; guests own exactly one
+// User is one authenticated person (GitHub identity, or a demo —
+// kind 'demo', owner directive 2026-12-15; demos own exactly one
 // hidden sandbox agent and cannot manage anything). Consent (task 248,
 // compliance P0): the recorded entry consent — NULL until the client
 // sent a consent payload (the web gate, task 247).
@@ -21,7 +21,7 @@ type User struct {
 	Login     string    `json:"login"`
 	Name      string    `json:"name"`
 	AvatarURL string    `json:"avatar_url"`
-	Kind      string    `json:"kind"` // 'github' | 'guest'
+	Kind      string    `json:"kind"` // 'github' | 'demo'
 	CreatedAt time.Time `json:"created_at"`
 	// ConsentAt is nil when the user never sent a consent payload.
 	ConsentAt *time.Time `json:"consent_at,omitempty"`
@@ -39,7 +39,7 @@ type Session struct {
 // User kinds.
 const (
 	UserKindGithub = "github"
-	UserKindGuest  = "guest"
+	UserKindDemo  = "demo"
 )
 
 const userCols = `id, github_id, login, name, avatar_url, kind, created_at, consent_at, consent_policy_version`
@@ -64,7 +64,7 @@ func scanUser(row interface{ Scan(...any) error }) (*User, error) {
 // UpsertUserByGitHubID inserts or refreshes a user by their GitHub id
 // (login/name/avatar_url are updated on every login) and returns the
 // row. kind is written on INSERT only — an existing row never flips
-// kind (a guest stays a guest across re-upserts).
+// kind (a demo stays a demo across re-upserts).
 func (d *DB) UpsertUserByGitHubID(ctx context.Context, githubID int64, login, name, avatarURL, kind string) (*User, error) {
 	if _, err := d.ExecContext(ctx, `INSERT INTO users (id, github_id, login, name, avatar_url, kind, created_at)
 VALUES (?, ?, ?, ?, ?, ?, ?)
@@ -83,7 +83,7 @@ ON CONFLICT(github_id) DO UPDATE SET login = excluded.login, name = excluded.nam
 	return u, nil
 }
 
-// GetUserByGitHubID returns one user by their GitHub id (the guest
+// GetUserByGitHubID returns one user by their GitHub id (the demo
 // endpoint uses it to tell a KNOWN device — its derived user row
 // already exists — from a fresh one; the cap applies to fresh only).
 func (d *DB) GetUserByGitHubID(ctx context.Context, githubID int64) (*User, error) {
@@ -180,9 +180,9 @@ func (d *DB) DeleteExpiredSessions(ctx context.Context) error {
 	return nil
 }
 
-// CountUsersByKind counts the users of one kind ('github' | 'guest') —
-// the global guest cap of the guest endpoint reads it with
-// kind='guest'.
+// CountUsersByKind counts the users of one kind ('github' | 'demo') —
+// the global demo cap of the demo endpoint reads it with
+// kind='demo'.
 func (d *DB) CountUsersByKind(ctx context.Context, kind string) (int, error) {
 	var n int
 	if err := d.QueryRowContext(ctx,
@@ -192,21 +192,21 @@ func (d *DB) CountUsersByKind(ctx context.Context, kind string) (int, error) {
 	return n, nil
 }
 
-// ListGuestUserIDs returns the ids of the guest users created before
+// ListDemoUserIDs returns the ids of the demo users created before
 // `cutoff` (the TTL sweep candidates).
-func (d *DB) ListGuestUserIDs(ctx context.Context, cutoff time.Time) ([]string, error) {
+func (d *DB) ListDemoUserIDs(ctx context.Context, cutoff time.Time) ([]string, error) {
 	rows, err := d.QueryContext(ctx,
 		`SELECT id FROM users WHERE kind = ? AND created_at < ?`,
-		UserKindGuest, cutoff.UTC().Format(time.RFC3339))
+		UserKindDemo, cutoff.UTC().Format(time.RFC3339))
 	if err != nil {
-		return nil, fmt.Errorf("db: list guest users: %w", err)
+		return nil, fmt.Errorf("db: list demo users: %w", err)
 	}
 	defer rows.Close()
 	var out []string
 	for rows.Next() {
 		var id string
 		if err := rows.Scan(&id); err != nil {
-			return nil, fmt.Errorf("db: scan guest user: %w", err)
+			return nil, fmt.Errorf("db: scan demo user: %w", err)
 		}
 		out = append(out, id)
 	}
@@ -270,7 +270,7 @@ type InteractionNode struct {
 
 // ListInteractionEdges aggregates A2A tasks by (declared sender, recipient).
 // Tasks without a known sender are not attributed to any edge.
-// Hidden (guest sandbox) agents are excluded on both sides — they are
+// Hidden (demo sandbox) agents are excluded on both sides — they are
 // invisible to the public interaction graph.
 func (d *DB) ListInteractionEdges(ctx context.Context) ([]InteractionEdge, error) {
 	rows, err := d.QueryContext(ctx, `SELECT
@@ -298,7 +298,7 @@ ORDER BY COUNT(*) DESC`)
 
 // ListInteractionNodes returns every agent as a graph node, with the
 // owner's avatar when the agent is owned by a logged-in user. Hidden
-// (guest sandbox) agents are excluded.
+// (demo sandbox) agents are excluded.
 func (d *DB) ListInteractionNodes(ctx context.Context) ([]InteractionNode, error) {
 	rows, err := d.QueryContext(ctx, `SELECT
   a.slug, a.name, COALESCE(u.avatar_url, '')

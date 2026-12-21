@@ -32,9 +32,9 @@ type Deps struct {
 	// one hub does not consume another hub's budget).
 	authLimiter *limiter
 
-	// guestLimiter rate-limits POST /api/auth/guest with its own,
-	// stricter budget (one guest flow cannot exhaust the auth limiter).
-	guestLimiter *limiter
+	// demoLimiter rate-limits POST /api/auth/demo with its own,
+	// stricter budget (one demo flow cannot exhaust the auth limiter).
+	demoLimiter *limiter
 }
 
 // NewRouter returns the /api mux. Public routes (registration, directory,
@@ -45,10 +45,10 @@ func NewRouter(d *Deps) http.Handler {
 		// Burst of 10, refilling one request per 6 seconds (~10/min/IP).
 		d.authLimiter = newLimiter(10, 6*time.Second)
 	}
-	if d.guestLimiter == nil {
-		// Stricter guest budget (config-tunable): burst 3, one refill
+	if d.demoLimiter == nil {
+		// Stricter demo budget (config-tunable): burst 3, one refill
 		// per 5 minutes (~12/IP/hour).
-		d.guestLimiter = newLimiter(d.Cfg.GuestIPBurst, d.Cfg.GuestIPRefill)
+		d.demoLimiter = newLimiter(d.Cfg.DemoIPBurst, d.Cfg.DemoIPRefill)
 	}
 	mux := http.NewServeMux()
 	auth := Middleware(d.DB)
@@ -65,9 +65,9 @@ func NewRouter(d *Deps) http.Handler {
 	mux.HandleFunc("GET /api/auth/github/start", d.limit(d.githubStart))
 	mux.HandleFunc("GET /api/auth/github/callback", d.limit(d.githubCallback))
 	mux.HandleFunc("POST /api/auth/dev-login", d.limit(d.devLogin))
-	// Guest mode (owner directive 2026-12-15): its OWN, stricter IP
-	// limiter — guests may not share the auth budget.
-	mux.HandleFunc("POST /api/auth/guest", d.limitGuest(d.guestLogin))
+	// Demo mode (owner directive 2026-12-15): its OWN, stricter IP
+	// limiter — demos may not share the auth budget.
+	mux.HandleFunc("POST /api/auth/demo", d.limitDemo(d.demoLogin))
 	mux.HandleFunc("POST /api/auth/logout", session(d.logout))
 
 	// Authenticated (agent must act on itself only).

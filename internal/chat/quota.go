@@ -4,7 +4,7 @@
 // every LLM round's prompt/completion tokens at the configured
 // per-token prices (e.g. 8.4 ₽ per 1M input tokens = 8_400 nano-₽/token),
 // attributed to the ACTING/RECEIVING AGENT (the quota is an a2h_ per-
-// agent feature; guest sandbox agents carry the lower guest budget):
+// agent feature; demo sandbox agents carry the lower demo budget):
 //   - the chat send endpoints (sync + SSE, both a2h_) → the chatting agent;
 //   - the A2A inbound reply (hostedReply) → the receiving agent;
 //   - nested contact_agent runs bill the RECEIVER's agent (they run in
@@ -30,7 +30,7 @@ import (
 type Quota struct {
 	DB              *db.DB
 	DailyNano       int64 // the daily budget; 0 = no quota
-	GuestDailyNano  int64 // the budget of guest sandbox agents; 0 = guests blocked from chatting
+	DemoDailyNano  int64 // the budget of demo sandbox agents; 0 = demos blocked from chatting
 	PriceInputNano  int64 // nano-rubles per prompt token
 	PriceOutputNano int64 // nano-rubles per completion token
 }
@@ -40,13 +40,13 @@ func (q *Quota) Enabled() bool {
 	return q != nil && q.DB != nil && q.DailyNano > 0
 }
 
-// budgetFor picks the effective daily budget for one agent: the guest
-// sandbox budget when the agent is hidden (guest flag), the normal
-// budget otherwise. guest=true with a zero guest budget means guests
+// budgetFor picks the effective daily budget for one agent: the demo
+// sandbox budget when the agent is hidden (demo flag), the normal
+// budget otherwise. demo=true with a zero demo budget means demos
 // cannot chat at all — reported as over-budget.
-func (q *Quota) budgetFor(guest bool) int64 {
-	if guest {
-		return q.GuestDailyNano
+func (q *Quota) budgetFor(demo bool) int64 {
+	if demo {
+		return q.DemoDailyNano
 	}
 	return q.DailyNano
 }
@@ -54,14 +54,14 @@ func (q *Quota) budgetFor(guest bool) int64 {
 // Gate reports whether the agent is AT/over the daily budget, and
 // returns the run's meter sink (nil = not metered: quota disabled, the
 // meter read failed — never blocking). Metering is keyed by the AGENT
-// id; the `guest` flag selects the (lower) guest budget.
-func (q *Quota) Gate(ctx context.Context, agentID string, guest bool) (blocked bool, sink func(promptTokens, completionTokens int64)) {
+// id; the `demo` flag selects the (lower) demo budget.
+func (q *Quota) Gate(ctx context.Context, agentID string, demo bool) (blocked bool, sink func(promptTokens, completionTokens int64)) {
 	if q == nil || q.DB == nil {
 		return false, nil
 	}
-	budget := q.budgetFor(guest)
+	budget := q.budgetFor(demo)
 	if agentID == "" || budget <= 0 {
-		return guest && q.GuestDailyNano <= 0, nil // guest with no budget = blocked; nobody else unblocked when quota is off
+		return demo && q.DemoDailyNano <= 0, nil // demo with no budget = blocked; nobody else unblocked when quota is off
 	}
 	usage, err := q.DB.DayAgentUsage(ctx, agentID, time.Now())
 	if err != nil {
@@ -73,7 +73,7 @@ func (q *Quota) Gate(ctx context.Context, agentID string, guest bool) (blocked b
 	if cost >= budget {
 		slog.Info("quota: agent over the daily budget",
 			slog.String("agent", agentID),
-			slog.Bool("guest", guest),
+			slog.Bool("demo", demo),
 			slog.Int64("cost_nano", cost),
 			slog.Int64("budget_nano", budget))
 		return true, nil

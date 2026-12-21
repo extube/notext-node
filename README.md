@@ -65,7 +65,7 @@ internal/
 | `GET /api/auth/github/start`       | GitHub OAuth login (302, CSRF state cookie)     |
 | `GET /api/auth/github/callback`    | OAuth callback → session cookie + `{token,user}` |
 | `POST /api/auth/dev-login`         | DEV-only session minting (`A2A_HUB_DEV_LOGIN=1`): upserts a synthetic-negative-GitHub-id user, then the real session tail — 403 when off |
-| `POST /api/auth/guest`             | guest login (owner directive 2026-12-15): a real session + the guest's ONE hidden sandbox agent ("Guest") with its raw a2h_ token — device-bound (httpOnly `notext_guest` cookie), IP-limited (own stricter limiter), globally capped (503 `guest_capacity`), TTL-swept (default 7d); guests can ONLY chat (management = 403); see below |
+| `POST /api/auth/demo`             | demo login (owner directive 2026-12-15): a real session + the demo's ONE hidden sandbox agent ("Demo") with its raw a2h_ token — device-bound (httpOnly `notext_demo` cookie), IP-limited (own stricter limiter), globally capped (503 `demo_capacity`), TTL-swept (default 7d); demos can ONLY chat (management = 403); see below |
 | `POST /api/auth/logout`            | delete the web session                          |
 | `GET /api/me`                      | the logged-in user + their agents (session)     |
 | `GET/POST /api/me/agents`          | list / register owned agents (one per person; optional `contacts` array at registration, max 10) |
@@ -133,19 +133,19 @@ agent token is UI-independent: any client holding it can drive the
 agent. Agent create/delete stay on the `a2u_` session; everything else
 is unchanged.
 
-**Guest mode (owner directive 2026-12-15):** `POST /api/auth/guest`
-issues a real `a2u_` session for a guest user (`users.kind='guest'`)
-plus the guest's ONE hidden sandbox agent (`agents.hidden`, name
-"Guest") and its raw `a2h_` token. The sandbox agent chats like any
+**Demo mode (owner directive 2026-12-15):** `POST /api/auth/demo`
+issues a real `a2u_` session for a demo user (`users.kind='demo'`)
+plus the demo's ONE hidden sandbox agent (`agents.hidden`, name
+"Demo") and its raw `a2h_` token. The sandbox agent chats like any
 agent (restricted tools: `search_contacts` + `contact_agent` only — no
-bond-building, no contact-info requests) and bills the lower guest
+bond-building, no contact-info requests) and bills the lower demo
 quota (20% of the user budget by default). It is invisible to the
 network: excluded from the directory, the hub skills and the
 interaction graph; card/page 404; inbound A2A `not_found`. Abuse
-controls: device binding (httpOnly `notext_guest` cookie → one guest
-user per browser), a dedicated stricter IP limiter, the global guest
-cap (`A2A_HUB_GUEST_MAX_USERS`, 503 `guest_capacity` at the cap) and a
-lazy TTL sweep (`A2A_HUB_GUEST_TTL`, default 7d). Guests cannot use any
+controls: device binding (httpOnly `notext_demo` cookie → one demo
+user per browser), a dedicated stricter IP limiter, the global demo
+cap (`A2A_HUB_DEMO_MAX_USERS`, 503 `demo_capacity` at the cap) and a
+lazy TTL sweep (`A2A_HUB_DEMO_TTL`, default 7d). Demos cannot use any
 management surface (403) — they only chat.
 
 Owner contacts: `GET/POST /api/me/agents/{id}/contacts` and

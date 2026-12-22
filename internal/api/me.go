@@ -366,22 +366,16 @@ func (d *Deps) createRegistrationContacts(ctx context.Context, agentID string, c
 
 // rejectBadSlug validates the slug and reserved/censored-list /
 // cool-down semantics; it writes the error response and returns false
-// on failure. Reserved and censored slugs are seeded into the
-// reserved_slugs table (internal/db/reserved_slugs.go) and checked
-// there; censored slugs are rejected without echoing the slug.
+// on failure. The reserved + censored lists are hardcoded
+// (internal/api/reserved_slugs.go) and checked via slugBlockReason;
+// censored slugs are rejected without echoing the slug.
 func (d *Deps) rejectBadSlug(w http.ResponseWriter, r *http.Request, slug string) bool {
 	if !slugRE.MatchString(slug) {
 		writeErr(w, http.StatusBadRequest, "invalid_slug",
 			"slug must match ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$")
 		return false
 	}
-	kind, err := d.DB.ReservedSlugKind(r.Context(), slug)
-	if err != nil {
-		slog.Error("api: reserved slug lookup failed", slog.Any("err", err))
-		writeErr(w, http.StatusInternalServerError, "internal", "lookup failed")
-		return false
-	}
-	if kind != "" {
+	if kind, _ := slugBlockReason(slug); kind != "" {
 		if kind == "censored" {
 			writeErr(w, http.StatusConflict, "censored_slug",
 				"slug is not allowed")
@@ -526,11 +520,7 @@ func (d *Deps) slugAvailable(w http.ResponseWriter, r *http.Request) {
 	}
 	available := slugRE.MatchString(slug)
 	if available {
-		kind, err := d.DB.ReservedSlugKind(r.Context(), slug)
-		if err != nil {
-			writeErr(w, http.StatusInternalServerError, "internal", "lookup failed")
-			return
-		}
+		kind, _ := slugBlockReason(slug)
 		available = kind == ""
 	}
 	if available {

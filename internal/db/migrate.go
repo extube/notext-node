@@ -55,14 +55,6 @@ func (d *DB) Migrate() error {
 		}
 		slog.Info("migration applied", slog.String("version", version))
 	}
-
-	// Seed the reserved + censored slug lists (idempotent — part of
-	// every Migrate call so server, migrate-cmd and tests all see them).
-	n, err := d.SeedReservedSlugs()
-	if err != nil {
-		return fmt.Errorf("db: seed reserved slugs: %w", err)
-	}
-	slog.Info("reserved slugs seeded", slog.Int("total", n))
 	return nil
 }
 

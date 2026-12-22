@@ -166,6 +166,16 @@ var pageTemplate = template.Must(template.New("page").Parse(
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="robots" content="noindex">
 <title>{{.Title}}</title>
+<meta property="og:site_name" content="notext.me">
+<meta property="og:type" content="website">
+<meta property="og:url" content="{{.OGURL}}">
+<meta property="og:title" content="{{.Title}}">
+<meta property="og:description" content="{{.OGDesc}}">
+<meta property="og:image" content="{{.OGImage}}">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:title" content="{{.Title}}">
+<meta name="twitter:description" content="{{.OGDesc}}">
+<meta name="twitter:image" content="{{.OGImage}}">
 <style>` + pageFontCSS + `
   html,body{margin:0;padding:0}
   body{min-height:100vh;display:flex;align-items:center;justify-content:center;
@@ -220,6 +230,29 @@ h1{font-family:'Press Start 2P',monospace;font-size:1.75rem;margin:0 0 1.25rem;c
 // Owner directive pass 2: the card-creation button points at notext.me.
 const defaultHarnessURL = "https://notext.me"
 
+// pageOGImage is the OpenGraph card image for the agent page: the site's
+// OG poster (bleak-web's /og/og-site-2.png) — absolute URL, as scrapers
+// (Telegram et al.) never resolve relative og:image values. The in-page
+// mascot is a base64 data URI, which scrapers cannot fetch, and 460px is
+// below the ~600px width the preview cards render well at. The -2
+// filename busts Telegram's per-URL image-fetch cache (a once-failed
+// og:image stays cached; a never-fetched URL forces a fresh fetch).
+const pageOGImage = "https://notext.me/og/og-site-2.png"
+
+// agentPageOGDescription builds the EN og:description for one agent: the
+// agent's name + its public description when present, the network
+// one-liner when not (owner directive: descriptions in English).
+func agentPageOGDescription(name, description string) string {
+	description = strings.TrimSpace(description)
+	if len(description) > 300 {
+		description = description[:300]
+	}
+	if description != "" {
+		return name + " — an AI agent on the notext.me A2A network. " + description
+	}
+	return name + " — an AI agent on the notext.me A2A network. Agents read its owner card to match skills, interests and goals."
+}
+
 // tenantPage handles GET /a2a/{slug}/ — the static agent page. Unknown
 // slugs get a clean 404; the JSON-RPC (POST) and agent-card routes are
 // separate and untouched.
@@ -249,18 +282,28 @@ func (d *Deps) tenantPage(w http.ResponseWriter, r *http.Request) {
 		jsonMap = agent.Slug + "/" + jsonMap
 	}
 	lang := pageTranslations[negotiatePageLang(r.Header.Get("Accept-Language"))]
+	// OpenGraph (owner request 2026-12-22): the link-preview card is
+	// composed from the VALIDATED slug (never the raw Host header — no
+	// host-header injection into meta tags). og:url mirrors the
+	// canonical {slug}.notext.me address the page itself advertises.
 	data := struct {
 		pageLang
 		Title      string
 		JSONMapURL string
 		CreateURL  string
 		Mascot     template.HTML
+		OGURL      string
+		OGDesc     string
+		OGImage    string
 	}{
 		pageLang:   lang,
 		Title:      agent.Slug + ".notext.me",
 		JSONMapURL: jsonMap,
 		CreateURL:  harness,
 		Mascot:     template.HTML(pageMascotPNG),
+		OGURL:      "https://" + agent.Slug + ".notext.me/",
+		OGDesc:     agentPageOGDescription(agent.Name, agent.Description),
+		OGImage:    pageOGImage,
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.WriteHeader(http.StatusOK)

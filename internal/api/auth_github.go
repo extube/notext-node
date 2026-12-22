@@ -15,6 +15,7 @@ import (
 	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -247,7 +248,12 @@ func (d *Deps) exchangeCode(r *http.Request, code string) (string, error) {
 	}
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	resp, err := githubHTTPClient.Do(req)
+	// The body must be replayable for doGitHub's one transient retry.
+	bodyStr := form.Encode()
+	req.GetBody = func() (io.ReadCloser, error) {
+		return io.NopCloser(strings.NewReader(bodyStr)), nil
+	}
+	resp, err := doGitHub(req)
 	if err != nil {
 		return "", err
 	}
@@ -278,7 +284,7 @@ func (d *Deps) githubGetJSON(r *http.Request, path, token string, out any) error
 	}
 	req.Header.Set("Accept", "application/vnd.github+json")
 	req.Header.Set("Authorization", "Bearer "+token)
-	resp, err := githubHTTPClient.Do(req)
+	resp, err := doGitHub(req)
 	if err != nil {
 		return err
 	}
@@ -295,6 +301,46 @@ func (d *Deps) githubGetJSON(r *http.Request, path, token string, out any) error
 
 // githubHTTPClient bounds GitHub round-trips.
 var githubHTTPClient = &http.Client{Timeout: 15 * time.Second}
+
+// doGitHub performs one GitHub round-trip with ONE automatic retry on
+// transient network failures (the login flow must survive a single
+// stale/dropped connection — the owner report 2026-12-22: the first
+// attempt hangs ~15s and fails, an immediate manual retry succeeds).
+// Deterministic HTTP responses (bad_verification_code, 401, …) are NOT
+// retried — only transport-level errors, and only when the request body
+// is replayable (GetBody set, or no body at all).
+func doGitHub(req *http.Request) (*http.Response, error) {
+	resp, err := githubHTTPClient.Do(req)
+	if err == nil || !transientNetErr(err) ||
+		(req.Body != nil && req.GetBody == nil) {
+		return resp, err
+	}
+	slog.Warn("api: github call failed, retrying once", slog.Any("err", err))
+	body, berr := req.GetBody()
+	if berr != nil {
+		return resp, err
+	}
+	defer body.Close()
+	retry := req.Clone(req.Context())
+	retry.Body = body
+	retry.GetBody = req.GetBody
+	return githubHTTPClient.Do(retry)
+}
+
+// transientNetErr reports whether err is a transport-level failure worth
+// one retry: net errors (timeouts, temporary) plus the classic dropped-
+// connection symptoms (reset / broken pipe / EOF / refused).
+func transientNetErr(err error) bool {
+	var ne net.Error
+	if errors.As(err, &ne) {
+		return true
+	}
+	msg := err.Error()
+	return strings.Contains(msg, "connection reset") ||
+		strings.Contains(msg, "broken pipe") ||
+		strings.Contains(msg, "EOF") ||
+		strings.Contains(msg, "connection refused")
+}
 
 // --- per-IP rate limiting for /api/auth/* ---
 

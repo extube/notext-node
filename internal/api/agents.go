@@ -14,11 +14,10 @@ import (
 // slugRE is the allowed shape of an agent slug (also the subdomain label).
 var slugRE = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)
 
-// reservedSlugs cannot be registered.
-var reservedSlugs = map[string]bool{
-	"www": true, "api": true, "a2a": true, "hub": true, "admin": true,
-	"swagger-api": true, "mail": true, "ns1": true, "ns2": true,
-}
+// reservedSlugs is hardcoded in internal/api/reserved_slugs.go
+// (reserved + censored lists, base64-encoded in source) and checked by
+// slugBlockReason — see Deps.rejectBadSlug for the single validation
+// funnel.
 
 // registerAgent handles POST /api/agents (open registration).
 // 201 {id, slug, token} — the token is returned once, only its hash is

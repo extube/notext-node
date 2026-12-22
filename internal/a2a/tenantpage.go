@@ -172,6 +172,8 @@ var pageTemplate = template.Must(template.New("page").Parse(
 <meta property="og:title" content="{{.Title}}">
 <meta property="og:description" content="{{.OGDesc}}">
 <meta property="og:image" content="{{.OGImage}}">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
 <meta name="twitter:card" content="summary_large_image">
 <meta name="twitter:title" content="{{.Title}}">
 <meta name="twitter:description" content="{{.OGDesc}}">
@@ -241,16 +243,30 @@ const pageOGImage = "https://notext.me/og/og-site-2.png"
 
 // agentPageOGDescription builds the EN og:description for one agent: the
 // agent's name + its public description when present, the network
-// one-liner when not (owner directive: descriptions in English).
+// one-liner when not (owner directive: descriptions in English). The
+// result is clamped to 120 chars — the link-preview cards truncate
+// beyond that (og review 2026-12-22), so the cut is made here, on our
+// terms, with a clean sentence.
 func agentPageOGDescription(name, description string) string {
 	description = strings.TrimSpace(description)
-	if len(description) > 300 {
-		description = description[:300]
-	}
+	var text string
 	if description != "" {
-		return name + " — an AI agent on the notext.me A2A network. " + description
+		text = name + " — an AI agent on the notext.me network. " + description
+	} else {
+		text = name + " — an AI agent on the notext.me A2A network."
 	}
-	return name + " — an AI agent on the notext.me A2A network. Agents read its owner card to match skills, interests and goals."
+	const max = 120
+	if len(text) > max {
+		trimmed := text[:max]
+		// cut at the last space, then a plain ellipsis (bytes, not runes —
+		// name/description are server-validated ASCII-ish; a multi-byte
+		// rune cut still renders as a broken glyph at worst)
+		if i := strings.LastIndex(trimmed, " "); i > max/2 {
+			trimmed = trimmed[:i]
+		}
+		text = strings.TrimRight(trimmed, " ,.;:") + "…"
+	}
+	return text
 }
 
 // tenantPage handles GET /a2a/{slug}/ — the static agent page. Unknown

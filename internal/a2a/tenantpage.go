@@ -231,11 +231,13 @@ h1{font-family:'Press Start 2P',monospace;font-size:1.75rem;margin:0 0 1.25rem;c
 const defaultHarnessURL = "https://notext.me"
 
 // pageOGImage is the OpenGraph card image for the agent page: the site's
-// OG poster (bleak-web's /og/og-site.png) — absolute URL, as scrapers
+// OG poster (bleak-web's /og/og-site-2.png) — absolute URL, as scrapers
 // (Telegram et al.) never resolve relative og:image values. The in-page
 // mascot is a base64 data URI, which scrapers cannot fetch, and 460px is
-// below the ~600px width the preview cards render well at.
-const pageOGImage = "https://notext.me/og/og-site.png"
+// below the ~600px width the preview cards render well at. The -2
+// filename busts Telegram's per-URL image-fetch cache (a once-failed
+// og:image stays cached; a never-fetched URL forces a fresh fetch).
+const pageOGImage = "https://notext.me/og/og-site-2.png"
 
 // agentPageOGDescription builds the EN og:description for one agent: the
 // agent's name + its public description when present, the network

@@ -364,16 +364,30 @@ func (d *Deps) createRegistrationContacts(ctx context.Context, agentID string, c
 	return nil
 }
 
-// rejectBadSlug validates the slug and reserved-list / cool-down
-// semantics; it writes the error response and returns false on failure.
+// rejectBadSlug validates the slug and reserved/censored-list /
+// cool-down semantics; it writes the error response and returns false
+// on failure. Reserved and censored slugs are seeded into the
+// reserved_slugs table (internal/db/reserved_slugs.go) and checked
+// there; censored slugs are rejected without echoing the slug.
 func (d *Deps) rejectBadSlug(w http.ResponseWriter, r *http.Request, slug string) bool {
 	if !slugRE.MatchString(slug) {
 		writeErr(w, http.StatusBadRequest, "invalid_slug",
 			"slug must match ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$")
 		return false
 	}
-	if reservedSlugs[slug] {
-		writeErr(w, http.StatusConflict, "reserved_slug", "slug is reserved: "+slug)
+	kind, err := d.DB.ReservedSlugKind(r.Context(), slug)
+	if err != nil {
+		slog.Error("api: reserved slug lookup failed", slog.Any("err", err))
+		writeErr(w, http.StatusInternalServerError, "internal", "lookup failed")
+		return false
+	}
+	if kind != "" {
+		if kind == "censored" {
+			writeErr(w, http.StatusConflict, "censored_slug",
+				"slug is not allowed")
+		} else {
+			writeErr(w, http.StatusConflict, "reserved_slug", "slug is reserved: "+slug)
+		}
 		return false
 	}
 	// Cool-down: recently deleted slugs are protected from instant reuse.
@@ -499,8 +513,8 @@ func bootstrapFiles(a *db.Agent) []db.AgentFile {
 }
 
 // slugAvailable handles GET /api/me/agents/slug-available?slug=… —
-// cheap check (reserved list, registered agents, cool-down) for the
-// live uniqueness UX.
+// cheap check (reserved/censored list, registered agents, cool-down)
+// for the live uniqueness UX.
 func (d *Deps) slugAvailable(w http.ResponseWriter, r *http.Request) {
 	if d.requireUser(w, r) == nil {
 		return
@@ -510,7 +524,15 @@ func (d *Deps) slugAvailable(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "bad_request", "slug query parameter is required")
 		return
 	}
-	available := slugRE.MatchString(slug) && !reservedSlugs[slug]
+	available := slugRE.MatchString(slug)
+	if available {
+		kind, err := d.DB.ReservedSlugKind(r.Context(), slug)
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, "internal", "lookup failed")
+			return
+		}
+		available = kind == ""
+	}
 	if available {
 		taken, err := d.DB.AgentSlugExists(r.Context(), slug)
 		if err != nil {

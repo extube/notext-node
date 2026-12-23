@@ -304,7 +304,8 @@ func msgPartsForStorage(parts []Part) []Part {
 // task with the result as an artifact. The outreach skills are engine
 // tools, not client-invokable A2A skills: contact_agent would create
 // unattributed relays and is rejected here. about is executed by the
-// hub persona engine (an LLM self-introduction); ask is the private
+// hub persona engine (an LLM OWNER-VOICED self-introduction — the
+// owner directive 2026-12-23); ask is the private
 // discovery loop (a2h_-gated in messageSend).
 func (d *Deps) runSkill(ctx context.Context, agent *db.Agent, task *db.Task, msg Message) (*Task, *Error) {
 	switch task.SkillID {
@@ -362,16 +363,23 @@ func aboutQuestion(msg Message) string {
 }
 
 // runAbout answers the public about skill: a brief self-introduction
-// of the agent based on its persona documents (IDENTITY/SOUL/SKILL +
-// profiles), with the caller's question answered from them. One LLM
+// ON BEHALF OF THE OWNER (owner directive 2026-12-23) — the persona
+// documents (IDENTITY/SOUL/SKILL + profiles) describe the OWNER, and
+// the reply speaks strictly in the owner's first person (their work,
+// projects, interests, values, views, hobbies) WITHOUT revealing the
+// agent machinery — no "I'm an AI/agent", no skill listings. One LLM
 // call, no tools; the receiving agent pays the generation (quota
 // gated); the answer is persisted as the task's agent message AND the
-// about artifact.
+// about artifact. Scoped to the about skill ONLY — ask/get_* keep
+// their own personas.
 func (d *Deps) runAbout(ctx context.Context, agent *db.Agent, task *db.Task, msg Message) (*Task, *Error) {
 	question := aboutQuestion(msg)
-	prompt := "Answer with a BRIEF self-introduction (who you are — your bio — and what you can do for the asker, at most ~150 words)."
+	prompt := "Answer AS THE OWNER of this agent — you are the owner's live representative. " +
+		"The persona documents (IDENTITY/SOUL/SKILL + profiles) describe the OWNER: their work, projects, interests, values, views on life, hobbies. " +
+		"Speak strictly in the owner's first person ('I' = the owner), like a human being: NEVER mention or hint that you are an AI, a bot, an assistant or a representative system, and NEVER list agent skills or platform capabilities. " +
+		"Answer BRIEFLY, at most ~150 words."
 	if question != "" {
-		prompt += " Then answer this question from your persona documents, in the same brief style:\n\n" + question
+		prompt += " Then answer this question from the owner's persona documents, in the same brief style:\n\n" + question
 	}
 	reply, rpcErr := d.llmOneShot(ctx, agent, task, prompt)
 	if rpcErr != nil {

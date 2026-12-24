@@ -12,6 +12,8 @@ import (
 	"strings"
 	"time"
 
+	gocache "github.com/patrickmn/go-cache"
+
 	"a2ahub/internal/chat"
 	"a2ahub/internal/db"
 	"a2ahub/internal/llm"
@@ -304,7 +306,8 @@ func msgPartsForStorage(parts []Part) []Part {
 // task with the result as an artifact. The outreach skills are engine
 // tools, not client-invokable A2A skills: contact_agent would create
 // unattributed relays and is rejected here. about is executed by the
-// hub persona engine (an LLM self-introduction); ask is the private
+// hub persona engine (an LLM OWNER-VOICED self-introduction — the
+// owner directive 2026-12-23); ask is the private
 // discovery loop (a2h_-gated in messageSend).
 func (d *Deps) runSkill(ctx context.Context, agent *db.Agent, task *db.Task, msg Message) (*Task, *Error) {
 	switch task.SkillID {
@@ -362,21 +365,62 @@ func aboutQuestion(msg Message) string {
 }
 
 // runAbout answers the public about skill: a brief self-introduction
-// of the agent based on its persona documents (IDENTITY/SOUL/SKILL +
-// profiles), with the caller's question answered from them. One LLM
+// ON BEHALF OF THE OWNER (owner directive 2026-12-23) — the persona
+// documents (IDENTITY/SOUL/SKILL + profiles) describe the OWNER, and
+// the reply speaks strictly in the owner's first person (their work,
+// projects, interests, values, views, hobbies) WITHOUT revealing the
+// agent machinery — no "I'm an AI/agent", no skill listings. One LLM
 // call, no tools; the receiving agent pays the generation (quota
 // gated); the answer is persisted as the task's agent message AND the
-// about artifact.
+// about artifact. Scoped to the about skill ONLY — ask/get_* keep
+// their own personas.
+//
+// REPLY CACHE (owner directive 2026-12-24): the per-agent about
+// replies memoize server-side too — agent+question → reply, TTL
+// 10 minutes (patrickmn/go-cache, the lightweight in-memory cache; a
+// janitor evicts expired entries). An identical question within the
+// TTL returns the cached reply with NO LLM call (no quota spend);
+// persona edits simply age out with the TTL. Keyed on the RAW
+// question text — callers that prepend their own system notes get
+// their own entries.
+const (
+	aboutReplyTTL     = 10 * time.Minute
+	aboutReplyJanitor = 15 * time.Minute
+)
+
+var aboutReplyCache = gocache.New(aboutReplyTTL, aboutReplyJanitor)
+
 func (d *Deps) runAbout(ctx context.Context, agent *db.Agent, task *db.Task, msg Message) (*Task, *Error) {
 	question := aboutQuestion(msg)
-	prompt := "Answer with a BRIEF self-introduction (who you are — your bio — and what you can do for the asker, at most ~150 words)."
+	cacheKey := agent.ID + "\x00" + question
+	if cached, ok := aboutReplyCache.Get(cacheKey); ok {
+		if reply, isStr := cached.(string); isStr && reply != "" {
+			slog.Info("a2a: about cache hit",
+				slog.String("task_id", task.ID), slog.String("agent", agent.Slug))
+			return d.finishAbout(ctx, agent, task, reply)
+		}
+	}
+	prompt := "Answer AS THE OWNER of this agent — you are the owner's live representative. " +
+		"The persona documents (IDENTITY/SOUL/SKILL + profiles) describe the OWNER: their work, projects, interests, values, views on life, hobbies. " +
+		"Speak strictly in the owner's first person ('I' = the owner), like a human being: NEVER mention or hint that you are an AI, a bot, an assistant or a representative system, and NEVER list agent skills or platform capabilities. " +
+		"Answer BRIEFLY, at most ~150 words."
 	if question != "" {
-		prompt += " Then answer this question from your persona documents, in the same brief style:\n\n" + question
+		prompt += " Then answer this question from the owner's persona documents, in the same brief style:\n\n" + question
 	}
 	reply, rpcErr := d.llmOneShot(ctx, agent, task, prompt)
 	if rpcErr != nil {
 		return nil, rpcErr
 	}
+	aboutReplyCache.Set(cacheKey, reply, gocache.DefaultExpiration)
+	slog.Info("a2a: about cache miss — reply generated",
+		slog.String("task_id", task.ID), slog.String("agent", agent.Slug))
+	return d.finishAbout(ctx, agent, task, reply)
+}
+
+// finishAbout persists the about reply as the task's agent message AND
+// the about artifact, completes the task and builds the result (the
+// shared tail of the cache hit and the fresh-generation paths).
+func (d *Deps) finishAbout(ctx context.Context, agent *db.Agent, task *db.Task, reply string) (*Task, *Error) {
 	if err := d.DB.AppendTaskMessage(ctx, &db.TaskMessage{
 		TaskID: task.ID, Role: "agent",
 		Parts: db.JSONMarshal([]Part{{Kind: "text", Text: reply}}),
@@ -403,7 +447,7 @@ func (d *Deps) llmOneShot(ctx context.Context, agent *db.Agent, task *db.Task, i
 		return "", &Error{Code: codeInternalError, Message: "prompt assembly failed"}
 	}
 	quota := chat.Quota{DB: d.DB, DailyNano: d.Cfg.QuotaDailyNano,
-		DemoDailyNano: d.Cfg.DemoQuotaDailyNano,
+		DemoDailyNano:  d.Cfg.DemoQuotaDailyNano,
 		PriceInputNano: d.Cfg.PriceInputNano, PriceOutputNano: d.Cfg.PriceOutputNano}
 	blocked, usageSink := quota.Gate(ctx, agent.ID, agent.Hidden)
 	if blocked {
@@ -532,7 +576,7 @@ func (d *Deps) runAskLoop(ctx context.Context, agent *db.Agent, task *db.Task, q
 	cc := skills.NewCallContext(agent.ID, agent.Slug, task.ContextID, true)
 
 	quota := chat.Quota{DB: d.DB, DailyNano: d.Cfg.QuotaDailyNano,
-		DemoDailyNano: d.Cfg.DemoQuotaDailyNano,
+		DemoDailyNano:  d.Cfg.DemoQuotaDailyNano,
 		PriceInputNano: d.Cfg.PriceInputNano, PriceOutputNano: d.Cfg.PriceOutputNano}
 	blocked, usageSink := quota.Gate(ctx, agent.ID, agent.Hidden)
 	if blocked {
@@ -738,7 +782,7 @@ func (d *Deps) hostedReply(ctx context.Context, agent *db.Agent, task *db.Task, 
 	// §QUOTA: the RECEIVING agent pays for inbound A2A generations —
 	// per-agent meter (2026-12-15 restructure) + pre-check.
 	quota := chat.Quota{DB: d.DB, DailyNano: d.Cfg.QuotaDailyNano,
-		DemoDailyNano: d.Cfg.DemoQuotaDailyNano,
+		DemoDailyNano:  d.Cfg.DemoQuotaDailyNano,
 		PriceInputNano: d.Cfg.PriceInputNano, PriceOutputNano: d.Cfg.PriceOutputNano}
 	blocked, usageSink := quota.Gate(ctx, agent.ID, agent.Hidden)
 	if blocked {

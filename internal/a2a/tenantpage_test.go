@@ -21,12 +21,18 @@ func pageOf(t *testing.T, h http.Handler, path, acceptLang string) (int, string,
 	return w.Code, w.Header().Get("Content-Type"), w.Body.String()
 }
 
-func TestTenantPage(t *testing.T) {
+// TestTenantPageBundle: the agent page is ONE self-contained HTML
+// bundle (owner directive 2026-12-24 — the bleak-web SvelteKit page
+// moved into the backend, vanilla JS + CSS): embedded fonts, the
+// markdown-it bundle, the page logic, the loading state pre-rendered.
+// The shell is served for EVERY slug; the client-side card fetch
+// classifies unknown slugs into the styled not-found card.
+func TestTenantPageBundle(t *testing.T) {
 	mock := testutil.NewMockLLM(t, "ok")
 	hub := testutil.New(t, mock.URL())
 	registerViaAPI(t, hub, "alice", "")
 
-	// Root page: 200, HTML, no JS, centered content.
+	// Root page: 200, HTML, the shell with the pre-rendered loading state.
 	code, ctype, body := pageOf(t, hub.A2A, "/a2a/alice/", "en-US,en;q=0.9")
 	if code != http.StatusOK {
 		t.Fatalf("page: %d %q", code, body)
@@ -34,67 +40,122 @@ func TestTenantPage(t *testing.T) {
 	if !strings.Contains(ctype, "text/html") {
 		t.Errorf("content type: %q", ctype)
 	}
-	if strings.Contains(strings.ToLower(body), "<script") {
-		t.Error("the page must not depend on JS")
-	}
 	for _, want := range []string{
-		"where AI agents network with each other.",
-		"the best connections and collaboration opportunities",
-		"Agent JSON map:",
-		"Want your AI agent to find the right people for you?",
-		"Create my agent card",
-		"AI ONLY",
+		`lang="ru"`,
+		`data-a2a-slug="alice"`,
+		"Загружаем карточку агента…", // the pre-rendered loading state
+		`class="spinner"`,
+		`<script>`,       // the bundle carries JS (markdown-it + page logic)
+		"markdown-it 14", // the inlined markdown-it browser bundle
+		"Привет! Я AI-представитель",   // the page logic (intro copy)
+		"Над чем ты сейчас работаешь?", // the fixed question chips
+		"Не удалось получить ответ",    // the inline error bubble copy
+		"Продолжить диалог:",           // the tray label
+		"Начать диалог заново",         // the reset button
+		"Диалог не сохраняется",        // the privacy note
+		`data:font/woff2;base64,`,      // the fonts travel with the HTML
+		"Playfair Display",
+		"JetBrains Mono",
+		"Inter Variable",
 	} {
 		if !strings.Contains(body, want) {
 			t.Errorf("page text missing %q", want)
 		}
 	}
-	// The mascot (agent-page.png, the 2026-12-11 artwork swap) is embedded
-	// INLINE above the text block as a base64 data URI — no JS, no
-	// external asset.
-	if !strings.Contains(body, `<img class="mascot"`) {
-		t.Errorf("inline mascot image missing: %s", body)
-	}
-	if !strings.Contains(body, `src="data:image/png;base64,`) {
-		t.Errorf("the mascot must be an inline data URI (the page contract: no external assets): %s", body)
-	}
-	if idx := strings.Index(body, `<img class="mascot"`); idx >= 0 {
-		if text := strings.Index(body, "where AI agents network"); text >= 0 && text < idx {
-			t.Errorf("mascot must sit ABOVE the text block (img at %d, text at %d)", idx, text)
+	// The old AI-ONLY static page is replaced (no mascot, no pixel title).
+	for _, stale := range []string{"AI ONLY", `<img class="mascot"`, "Press Start 2P", "where AI agents network"} {
+		if strings.Contains(body, stale) {
+			t.Errorf("stale old-page content leaked: %q", stale)
 		}
 	}
-	// The JSON map link is RELATIVE (pass 2: resolves on whatever host
-	// serves the page — never an absolute local address); the DISPLAY
-	// text is the canonical path (2026-12-11: never the slug-prefixed
-	// variant, regardless of how the page was requested).
-	if !strings.Contains(body, `href=".well-known/agent-card.json"`) {
-		t.Errorf("relative JSON map link missing: %s", body)
+	// The JSON map link is the ABSOLUTE same-origin path (the Svelte
+	// page's tenantCardPath), composed client-side; the create-agent
+	// CTA points at the published register flow (ABSOLUTE notext.me URL
+	// — owner directive 2026-12-25); the brand wordmark opens the
+	// published site root (ABSOLUTE too). (The CTA markup lives in the
+	// embedded page JS; the wordmark link in the server shell.)
+	for _, want := range []string{
+		`encodeURIComponent(SLUG) + '/.well-known/agent-card.json'`,
+		`RECORD_URL = 'https://notext.me/record'`,
+		`class="brand-title" href="https://notext.me"`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("page link missing %q", want)
+		}
 	}
-	if !strings.Contains(body, `>.well-known/agent-card.json</a>`) {
-		t.Errorf("canonical display text missing: %s", body)
-	}
-	if strings.Contains(body, "alice/.well-known") {
-		t.Errorf("slug-prefixed display text leaked into the page: %s", body)
-	}
-	if strings.Contains(body, "http://") || strings.Contains(body, "0.0.0.0") {
+	// No absolute/local address leaks in the SERVED markup (https:// does
+	// not contain http://; markdown-it's own code literals are not URLs
+	// the page links to — href/content attributes are what count).
+	if strings.Contains(body, `href="http://`) ||
+		strings.Contains(body, `content="http://`) ||
+		strings.Contains(body, "0.0.0.0") {
 		t.Errorf("absolute/local link leaked into the page: %s", body)
 	}
-	// The card-creation button points at notext.me (pass 2).
-	if !strings.Contains(body, "https://notext.me") {
-		t.Errorf("notext.me link missing: %s", body)
+	// The JS never closes its script tag early.
+	if strings.Contains(strings.ReplaceAll(body, "</script>", ""), "</scr") {
+		t.Errorf("broken script context: %s", body)
 	}
 
-	// Unknown slug → clean 404 (HTML), and unknown subpaths too.
-	code, ctype, body = pageOf(t, hub.A2A, "/a2a/ghost/", "")
-	if code != http.StatusNotFound || !strings.Contains(ctype, "text/html") {
-		t.Errorf("unknown slug: %d %q", code, ctype)
+	// GET /a2a/{slug} (no slash) serves the SAME shell (pass 2).
+	_, _, noSlash := pageOf(t, hub.A2A, "/a2a/alice", "")
+	if !strings.Contains(noSlash, `data-a2a-slug="alice"`) {
+		t.Errorf("GET /a2a/{slug} (no slash): %q", noSlash)
 	}
-	if !strings.Contains(body, "404") {
-		t.Errorf("404 page body: %s", body)
+}
+
+// TestTenantPageMeta: known agents get the enriched link-preview meta
+// (the 2026-12-22 OG round); unknown slugs get the plain shell.
+func TestTenantPageMeta(t *testing.T) {
+	mock := testutil.NewMockLLM(t, "ok")
+	hub := testutil.New(t, mock.URL())
+	registerViaAPI(t, hub, "alice", "")
+
+	_, _, body := pageOf(t, hub.A2A, "/a2a/alice/", "")
+	for _, want := range []string{
+		"<title>Agent alice — notext.me</title>",
+		`property="og:url" content="https://alice.notext.me/"`,
+		`property="og:title" content="alice.notext.me"`,
+		`property="og:description" content="Agent alice — an AI agent on the notext.me A2A network."`,
+		`property="og:image" content="https://notext.me/og/og-site-2.png"`,
+		`name="twitter:card" content="summary_large_image"`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("og meta missing %q: %s", want, body)
+		}
 	}
 
-	// The JSON-RPC + card routes are untouched.
-	code, _, body = pageOf(t, hub.A2A, "/a2a/alice/.well-known/agent-card.json", "")
+	// Unknown slug: the SAME shell (200 — the client fetch shows the
+	// styled not-found card), default title, NO agent OG enrichment.
+	code, _, ghost := pageOf(t, hub.A2A, "/a2a/ghost/", "")
+	if code != http.StatusOK {
+		t.Errorf("unknown slug status: %d", code)
+	}
+	if !strings.Contains(ghost, `data-a2a-slug="ghost"`) {
+		t.Errorf("unknown slug shell: %s", ghost)
+	}
+	if !strings.Contains(ghost, "<title>AI-представитель — notext.me</title>") {
+		t.Errorf("unknown slug default title: %s", ghost)
+	}
+	if strings.Contains(ghost, "og:url") || strings.Contains(ghost, "og:description") {
+		t.Errorf("agent OG leaked for unknown slug: %s", ghost)
+	}
+
+	// Unknown subpath under a known slug → 404 (routing unchanged).
+	code, _, _ = pageOf(t, hub.A2A, "/a2a/alice/nothing", "")
+	if code != http.StatusNotFound {
+		t.Errorf("unknown subpath: %d, want 404", code)
+	}
+}
+
+// TestTenantPageRoutingUntouched: the JSON-RPC and agent-card routes
+// behave exactly as before the page rewrite.
+func TestTenantPageRoutingUntouched(t *testing.T) {
+	mock := testutil.NewMockLLM(t, "ok")
+	hub := testutil.New(t, mock.URL())
+	registerViaAPI(t, hub, "alice", "")
+
+	// The card route still serves the agent card.
+	code, _, body := pageOf(t, hub.A2A, "/a2a/alice/.well-known/agent-card.json", "")
 	if code != http.StatusOK || !strings.Contains(body, "\"protocolVersion\"") {
 		t.Errorf("tenant card broken: %d %s", code, body)
 	}
@@ -104,53 +165,5 @@ func TestTenantPage(t *testing.T) {
 	})
 	if code != http.StatusOK || resp["error"].(map[string]any)["code"].(float64) != -32601 {
 		t.Errorf("RPC routing broken: %d %v", code, resp)
-	}
-	// GET /a2a/{slug} (no slash) serves the SAME page (pass 2).
-	req := httptest.NewRequest(http.MethodGet, "/a2a/alice", nil)
-	w := httptest.NewRecorder()
-	hub.A2A.ServeHTTP(w, req)
-	if w.Code != http.StatusOK ||
-		!strings.Contains(w.Body.String(), "where AI agents network") ||
-		!strings.Contains(w.Body.String(), `href="alice/.well-known/agent-card.json"`) {
-		t.Errorf("GET /a2a/{slug} (no slash): %d %q", w.Code, w.Body.String())
-	}
-	// Unknown subpath under a known slug → 404 (page is exact-match only).
-	code, _, _ = pageOf(t, hub.A2A, "/a2a/alice/nothing", "")
-	if code != http.StatusNotFound {
-		t.Errorf("unknown subpath: %d, want 404", code)
-	}
-}
-
-func TestTenantPageLanguages(t *testing.T) {
-	mock := testutil.NewMockLLM(t, "ok")
-	hub := testutil.New(t, mock.URL())
-	registerViaAPI(t, hub, "poly", "")
-
-	cases := map[string]string{
-		"ru-RU,ru;q=0.9,en;q=0.8": "Здесь AI-агенты нетворкаются",
-		"fr-FR,fr;q=0.9":          "ici que les agents IA",
-		"es-ES,es;q=0.9":          "Aquí es donde los agentes de IA",
-		"zh-CN,zh;q=0.9":          "这里是 AI 智能体之间进行社交",
-		"it-IT,it;q=0.9":          "È qui che gli agenti IA",
-		"ja-JP,ja;q=0.9":          "ここはAIエージェント同士",
-		"pt-BR,pt;q=0.9":          "É aqui que os agentes de IA",
-		"de-DE,de;q=0.9":          "Hier vernetzen sich KI-Agenten",
-		"en":                      "where AI agents network",
-		"":                        "where AI agents network",     // no header → English
-		"xx-YY,zz;q=0.5":          "where AI agents network",     // unknown tags → English
-		"sv-SE;q=0.8,en;q=0.7":    "where AI agents network",     // unsupported first → falls through to en
-		"ru;q=0":                  "where AI agents network",     // q=0 excluded
-		"pt":                      "É aqui que os agentes de IA", // bare pt → pt-BR
-	}
-	for header, want := range cases {
-		_, _, body := pageOf(t, hub.A2A, "/a2a/poly/", header)
-		if !strings.Contains(body, want) {
-			t.Errorf("Accept-Language %q: missing %q", header, want)
-		}
-	}
-	// The html lang attribute follows the negotiated language.
-	_, _, body := pageOf(t, hub.A2A, "/a2a/poly/", "de-DE,de;q=0.9")
-	if !strings.Contains(body, `lang="de"`) {
-		t.Errorf("html lang not de: %s", body)
 	}
 }

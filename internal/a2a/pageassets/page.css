@@ -1,0 +1,739 @@
+/*
+ * /a2a/{slug} page styles — the vanilla port of the bleak-web SvelteKit
+ * page (src/routes/a2a/[slug]/+page.svelte + ./agent-page-tokens.css,
+ * owner brief 2026-12-23/24). Rules are grouped in the SAME cascade
+ * order the SPA ships: the layout globals the page inherits (base.css +
+ * tokens.css replicas) first, then the page tokens, then the component
+ * styles verbatim (:global() flattened). __FONT_*__ placeholders are
+ * with the HTML (the page contract: no external assets). The seven
+ * font data-URI slots are replaced at init from the embedded woff2
+ * files.
+ *
+ * Fonts (owner decision: only the three families the page uses, inline):
+ *   Inter Variable       — body ('Поговорить с <name>', bubbles, chips, buttons)
+ *   Playfair Display 700 — titles (agent name, wordmark, error title)
+ *   JetBrains Mono 400   — the footer JSON link
+ * The @font-face blocks replicate the @fontsource CSS the SPA ships,
+ * INCLUDING the absence of unicode-range on the static families and the
+ * import order (latin first, then cyrillic).
+ */
+
+/* ---------------- @fontsource-variable/inter (index.css) ---------------- */
+@font-face{font-family:'Inter Variable';font-style:normal;font-display:swap;font-weight:100 900;
+  src:url(data:font/woff2;base64,__FONT_INTER_LATIN__) format('woff2-variations');
+  unicode-range:U+0000-00FF,U+0131,U+0152-0153,U+02BB-02BC,U+02C6,U+02DA,U+02DC,U+0304,U+0308,U+0329,U+2000-206F,U+20AC,U+2122,U+2191,U+2193,U+2212,U+2215,U+FEFF,U+FFFD}
+@font-face{font-family:'Inter Variable';font-style:normal;font-display:swap;font-weight:100 900;
+  src:url(data:font/woff2;base64,__FONT_INTER_CYRILLIC__) format('woff2-variations');
+  unicode-range:U+0301,U+0400-045F,U+0490-0491,U+04B0-04B1,U+2116}
+@font-face{font-family:'Inter Variable';font-style:normal;font-display:swap;font-weight:100 900;
+  src:url(data:font/woff2;base64,__FONT_INTER_CYRILLIC_EXT__) format('woff2-variations');
+  unicode-range:U+0460-052F,U+1C80-1C8A,U+20B4,U+2DE0-2DFF,U+A640-A69F,U+FE2E-FE2F}
+
+/* ---------------- @fontsource/playfair-display (latin-700, cyrillic-700) ---------------- */
+@font-face{font-family:'Playfair Display';font-style:normal;font-display:swap;font-weight:700;
+  src:url(data:font/woff2;base64,__FONT_PLAYFAIR_LATIN__) format('woff2')}
+@font-face{font-family:'Playfair Display';font-style:normal;font-display:swap;font-weight:700;
+  src:url(data:font/woff2;base64,__FONT_PLAYFAIR_CYRILLIC__) format('woff2')}
+
+/* ---------------- @fontsource/jetbrains-mono (latin-400, cyrillic-400) ---------------- */
+@font-face{font-family:'JetBrains Mono';font-style:normal;font-display:swap;font-weight:400;
+  src:url(data:font/woff2;base64,__FONT_JBMONO_LATIN__) format('woff2')}
+@font-face{font-family:'JetBrains Mono';font-style:normal;font-display:swap;font-weight:400;
+  src:url(data:font/woff2;base64,__FONT_JBMONO_CYRILLIC__) format('woff2')}
+
+/* ---------------- base.css globals the page inherits (replica) ---------------- */
+*, *::before, *::after { box-sizing: border-box; }
+
+html, body { margin: 0; padding: 0; }
+
+body {
+  background: #0d1117; /* the site's --bg-canvas (tokens-notext.css) */
+  color: #f0f0f0;      /* --color-text */
+  font-family: 'Inter Variable', 'Inter', system-ui, sans-serif; /* --font-body */
+  letter-spacing: 0.02em;
+  line-height: 1.5;
+  -webkit-font-smoothing: antialiased;
+}
+
+/* h1/h2/h3 defaults — the page styles override family/weight/size/color,
+ * but letter-spacing/line-height/margin leak through on the page's
+ * headings exactly as they do in the SPA. */
+h1, h2, h3 {
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  line-height: 1.2;
+  margin: 0;
+}
+
+a { color: #fedc5c; text-decoration: none; } /* --color-accent */
+
+button {
+  font-family: 'Inter Variable', 'Inter', system-ui, sans-serif;
+  cursor: pointer;
+}
+
+/* Visible focus for keyboard navigation (AA basics). */
+:focus-visible {
+  outline: 2px solid #fedc5c;
+  outline-offset: 2px;
+}
+
+/* Motion rules (DESIGN §4.6): under prefers-reduced-motion everything
+ * collapses to instant — the base.css catch-all the page inherits. */
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+  html { scroll-behavior: auto !important; }
+}
+
+/* base.css .cta (global): the page's .cta rules below override
+ * background/radius/padding/weight, but min-height 48px leaks through. */
+.cta {
+  background: #fedc5c;
+  color: #101213;
+  border: none;
+  border-radius: 999px;
+  min-height: 48px;
+  padding: 0 1.5rem;
+  font-weight: 600;
+}
+
+/* ---------------- /a2a/{slug} design tokens (agent-page-tokens.css) ---------------- */
+.page {
+  --bg-backdrop: #e2ddd5;
+  --bg-header: #262423;
+  --bg-sheet: #ede8e2;
+  --bg-card: #f7f4f0;
+  --bg-chip: #ede8e2;
+  --bg-chip-hover: #e3ddd4;
+  --ink: #1e1e1e;
+  --ink-2: #5c5852;
+  --ink-3: #6e6a64;
+  --accent: #4e7a5b;
+  --accent-hover: #3f654a;
+  --white: #ffffff;
+  --sage: #5e8c6a;
+  --card-border: #dcd6cd;
+  --chip-border: #d4cec4;
+  --agent-bubble-border: #d8d2c9;
+  --divider: #e4dfd7;
+  --serif: 'Playfair Display', Georgia, serif;
+  --mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+
+/* ---------------- the component styles (+page.svelte <style> verbatim) ---------------- */
+
+/* ---------------- the sheet + header ---------------- */
+.page {
+  min-height: 100dvh;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  background: var(--bg-backdrop);
+}
+
+/* The dialog fills the viewport and scrolls INSIDE the feed. */
+.page.dialog-view {
+  height: 100dvh;
+  overflow: hidden;
+}
+
+.topbar {
+  width: 100%;
+  background: var(--bg-header);
+  padding: 1.75rem 0 3.25rem;
+  display: flex;
+  justify-content: center;
+  flex: none;
+}
+
+/* The landing wordmark at a small size (Playfair 800, -0.02em;
+   .ME in the landing sage) — click opens the / page. */
+.brand-title {
+  border: none;
+  background: none;
+  padding: 0;
+  cursor: pointer;
+  font-family: var(--serif);
+  font-weight: 800;
+  font-size: 18px;
+  letter-spacing: -0.02em;
+  line-height: 1;
+  color: var(--white);
+  white-space: nowrap;
+  text-decoration: none;
+}
+
+/* no focus ring line on the wordmark (owner round 2026-12-23) */
+.brand-title:focus-visible {
+  outline: none;
+}
+
+.brand-title:hover {
+  opacity: 0.85;
+}
+
+.brand-title .me {
+  color: var(--sage);
+}
+
+.sheet {
+  width: 100%;
+  max-width: 720px;
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  background: var(--bg-sheet);
+  border-radius: 28px 28px 0 0;
+  margin-top: -24px;
+  position: relative;
+  z-index: 1;
+}
+
+.cards {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 0.875rem;
+  padding: 0.75rem 1rem 0;
+  animation: fadeSlideUp 0.25s ease-out;
+}
+
+/* ---------------- cards ---------------- */
+.mini-card {
+  background: var(--bg-card);
+  border: 1px solid var(--card-border);
+  border-radius: 24px;
+  animation: fadeSlideUp 0.25s ease-out;
+}
+
+.state-block {
+  flex: 1;
+  display: flex;
+  align-items: flex-start;
+  justify-content: center;
+  padding: 2.5rem 1rem 0;
+}
+
+.loading-card,
+.error-card {
+  width: 100%;
+  padding: 1.5rem;
+  text-align: center;
+}
+
+.loading-text,
+.error-title,
+.error-text {
+  margin: 0;
+}
+
+.loading-text {
+  font-size: 13px;
+  color: var(--ink-3);
+}
+
+.spinner {
+  display: inline-block;
+  width: 22px;
+  height: 22px;
+  border: 2px solid var(--chip-border);
+  border-top-color: var(--accent);
+  border-radius: 50%;
+  animation: spin 0.8s linear infinite;
+}
+
+.error-title {
+  font-family: var(--serif);
+  font-weight: 700;
+  font-size: 20px;
+  color: var(--ink);
+  margin-bottom: 0.375rem;
+}
+
+.error-text {
+  font-size: 13px;
+  color: var(--ink-2);
+  line-height: 1.5;
+  margin-bottom: 1rem;
+}
+
+/* ---------------- hero card (state 1, card 1) ---------------- */
+.hero-card {
+  padding: 1.5rem;
+  text-align: center;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+}
+
+.avatar {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--bg-sheet);
+  border-radius: 50%;
+  flex: none;
+  overflow: hidden;
+}
+
+.avatar-lg {
+  width: 96px;
+  height: 96px;
+  box-shadow: 0 0 0 4px var(--bg-sheet);
+}
+
+.greet {
+  margin: 0.75rem 0 0;
+  font-size: 13px;
+  color: var(--ink-3);
+}
+
+.agent-name {
+  margin: 0.25rem 0 0;
+  font-family: var(--serif);
+  font-weight: 700;
+  font-size: 26px;
+  line-height: 1.15;
+  color: var(--ink);
+}
+
+.agent-desc {
+  margin: 0.5rem 0 0;
+  max-width: 320px;
+  font-size: 14px;
+  line-height: 1.6;
+  color: var(--ink-2);
+}
+
+/* ---------------- CTA pills ---------------- */
+.cta {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.5rem;
+  border: none;
+  cursor: pointer;
+  color: var(--white);
+  background: var(--accent);
+  font-family: inherit;
+  transition: background 0.15s ease;
+}
+
+.cta:hover {
+  background: var(--accent-hover);
+}
+
+.cta-primary {
+  margin-top: 1.25rem;
+  border-radius: 999px;
+  padding: 0.75rem 1.5rem;
+  font-size: 14px;
+  font-weight: 500;
+}
+
+.cta-compact {
+  border-radius: 999px;
+  padding: 0.375rem 0.875rem;
+  font-size: 12px;
+  font-weight: 500;
+  flex: none;
+}
+
+.cta-secondary {
+  border-radius: 999px;
+  padding: 0.625rem 1.25rem;
+  font-size: 13px;
+  font-weight: 500;
+}
+
+.cta-icon {
+  flex: none;
+}
+
+/* ---------------- interaction card (state 1, card 2) ---------------- */
+.talk-card {
+  padding: 1.25rem;
+}
+
+.talk-head {
+  display: flex;
+  align-items: center;
+}
+
+/* Two-tone mixed weight (owner prompt 2026-12-23): the prefix is
+   regular muted warm gray, the name semibold deep charcoal — Inter
+   (the base.css h2 pixel font is overridden here), 17px. */
+.talk-title {
+  display: flex;
+  align-items: center;
+  margin: 0;
+  font-family: var(--font-body, 'Inter', system-ui, sans-serif);
+  font-size: 17px;
+  line-height: 1.3;
+  min-width: 0;
+}
+
+.talk-muted {
+  font-weight: 400;
+  color: var(--ink-3);
+  white-space: nowrap;
+}
+
+.talk-name {
+  font-weight: 600;
+  color: var(--ink);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.talk-chevron {
+  color: var(--ink-3);
+  margin-left: 4px;
+  flex: none;
+}
+
+.chip-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 0.625rem;
+  margin-top: 1rem;
+}
+
+/* ---------------- chips ---------------- */
+.chip {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+  width: 100%;
+  text-align: left;
+  font-family: inherit;
+  background: var(--bg-chip);
+  border: 1px solid var(--chip-border);
+  border-radius: 14px;
+  color: var(--ink);
+  cursor: pointer;
+  transition: background 0.15s ease;
+}
+
+.chip:hover:not(:disabled) {
+  background: var(--bg-chip-hover);
+}
+
+.chip:disabled {
+  cursor: default;
+  opacity: 0.55;
+}
+
+.chip-full {
+  padding: 0.875rem 1rem;
+  font-size: 14px;
+  border-radius: 16px;
+}
+
+.chip-rest {
+  padding: 0.625rem 0.875rem;
+  font-size: 13px;
+}
+
+.chip-icon {
+  color: var(--ink-2);
+  display: inline-flex;
+  flex: none;
+}
+
+/* the privacy note UNDER the whole talk block (owner round 2026-12-23) */
+.privacy-note {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.4rem;
+  margin: 0.125rem 0.25rem 0;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--ink-3);
+  animation: fadeSlideUp 0.25s ease-out;
+}
+
+.privacy-icon {
+  flex: none;
+  margin-top: 1px;
+}
+
+.chip-label {
+  flex: 1;
+  min-width: 0;
+}
+
+.chip-arrow {
+  color: var(--ink-3);
+  display: inline-flex;
+  flex: none;
+}
+
+/* ---------------- compact agent bar (state 2) ---------------- */
+.agent-bar {
+  border-radius: 20px;
+  padding: 0.75rem 1rem;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  flex: none;
+}
+
+.bar-left {
+  display: flex;
+  align-items: center;
+  gap: 0.625rem;
+  border: none;
+  background: none;
+  padding: 0;
+  cursor: pointer;
+  text-align: left;
+  min-width: 0;
+  font-family: inherit;
+}
+
+.avatar-bar {
+  width: 48px;
+  height: 48px;
+}
+
+.bar-names {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.bar-name {
+  font-family: var(--serif);
+  font-weight: 700;
+  font-size: 17px;
+  color: var(--ink);
+  line-height: 1.2;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.bar-sub {
+  font-size: 12px;
+  color: var(--ink-3);
+  line-height: 1.3;
+}
+
+/* ---------------- conversation card (state 2) ---------------- */
+.chat-card {
+  padding: 1rem;
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+}
+
+.feed {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 0.75rem;
+  padding-right: 0.25rem;
+}
+
+.row {
+  display: flex;
+  align-items: flex-end;
+  gap: 0.5rem;
+}
+
+.row-user {
+  justify-content: flex-end;
+}
+
+.row-agent {
+  justify-content: flex-start;
+}
+
+.bubble {
+  max-width: 85%;
+  padding: 0.625rem 1rem;
+  font-size: 14px;
+  line-height: 1.6;
+  animation: fadeSlideUp 0.25s ease-out;
+  overflow-wrap: break-word;
+  min-width: 0;
+}
+
+.bubble-user {
+  background: var(--accent);
+  color: var(--white);
+  border-radius: 18px;
+  border-bottom-right-radius: 4px;
+  max-width: 82%;
+  margin-left: auto;
+}
+
+.bubble-agent {
+  background: var(--bg-sheet);
+  color: var(--ink);
+  border: 1px solid var(--agent-bubble-border);
+  border-radius: 18px;
+  border-bottom-left-radius: 4px;
+}
+
+.bubble-agent p {
+  margin: 0;
+}
+
+.bubble-agent p + p {
+  margin-top: 0.5rem;
+}
+
+.bubble-agent ul,
+.bubble-agent ol {
+  margin: 0.25rem 0;
+  padding-left: 1.25rem;
+}
+
+.bubble-agent a {
+  color: var(--accent-hover);
+}
+
+.typing-bubble {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.3rem;
+  padding: 0.875rem 1rem;
+}
+
+.dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--ink-3);
+  animation: pulse 1s ease-in-out infinite;
+}
+
+.dot:nth-child(2) {
+  animation-delay: 0.15s;
+}
+
+.dot:nth-child(3) {
+  animation-delay: 0.3s;
+}
+
+/* the generated pixel-art avatar fills its circular container,
+ * pixelated so the pixels stay crisp at any size (AgentAvatar.svelte) */
+.pixel-avatar {
+  display: block;
+  width: 100%;
+  height: 100%;
+  image-rendering: pixelated;
+}
+
+/* ---------------- the chips tray ---------------- */
+.tray {
+  border-top: 1px solid var(--divider);
+  padding-top: 0.75rem;
+  margin-top: 0.75rem;
+  flex: none;
+}
+
+.tray-label {
+  margin: 0 0 0.5rem;
+  font-size: 11px;
+  color: var(--ink-3);
+}
+
+.chip-tray {
+  margin-top: 0;
+  gap: 0.5rem;
+}
+
+.reset-btn {
+  width: 100%;
+  border: 1px solid var(--chip-border);
+  background: none;
+  border-radius: 14px;
+  padding: 0.625rem 0.875rem;
+  font-family: inherit;
+  font-size: 13px;
+  color: var(--ink-2);
+  cursor: pointer;
+  transition: background 0.15s ease;
+}
+
+.reset-btn:hover {
+  background: var(--bg-chip-hover);
+}
+
+/* ---------------- the footer ---------------- */
+.foot {
+  margin-top: auto;
+  padding: 0.75rem 1rem 1.25rem;
+  text-align: center;
+  font-family: var(--mono);
+  font-size: 12px;
+  color: var(--ink-3);
+  flex: none;
+}
+
+.foot-link {
+  color: inherit;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.foot-link:hover {
+  color: var(--ink);
+}
+
+/* ---------------- animations ---------------- */
+@keyframes fadeSlideUp {
+  from {
+    opacity: 0;
+    transform: translateY(8px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@keyframes pulse {
+  0%,
+  100% {
+    opacity: 0.35;
+  }
+  50% {
+    opacity: 1;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .mini-card,
+  .cards,
+  .bubble {
+    animation: none;
+  }
+
+  .dot,
+  .spinner {
+    animation-duration: 0s;
+  }
+}

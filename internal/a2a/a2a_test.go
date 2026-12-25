@@ -373,12 +373,13 @@ func TestMessageSendValidationAndUnknownMethods(t *testing.T) {
 	if resp["error"].(map[string]any)["code"].(float64) != -32003 {
 		t.Errorf("unknown slug: %v", resp)
 	}
-	// GET on the RPC endpoint → the human-facing page (pass 2: served on
-	// both the slash and no-slash routes).
+	// GET on the RPC endpoint → the human-facing page shell (pass 2:
+	// served on both the slash and no-slash routes; the 2026-12-24
+	// bundle replaced the static AI-ONLY page).
 	req := httptest.NewRequest(http.MethodGet, "/a2a/v", nil)
 	w := httptest.NewRecorder()
 	hub.A2A.ServeHTTP(w, req)
-	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "where AI agents network") {
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "Загружаем карточку агента") {
 		t.Errorf("GET on /a2a/v: %d %q", w.Code, w.Body.String())
 	}
 }

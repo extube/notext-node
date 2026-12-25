@@ -12,7 +12,10 @@
 // slug, exactly like the SPA did.
 //
 // The shell is served for EVERY slug (200): the page's own JS fetches
-// the per-tenant card at GET /a2a/{slug}/.well-known/agent-card.json and
+// the per-tenant card — at /.well-known/agent-card.json when the page is
+// served from a slug subdomain (nginx maps that root to
+// GET /a2a/{slug}/.well-known/agent-card.json), at the prefixed
+// /a2a/{slug}/.well-known/agent-card.json in the path form — and
 // classifies the failure itself (unknown slug → the styled not-found
 // card) — the exact client-side data flow of the SPA, loading spinner
 // included. The DB lookup remains ONLY for the link-preview meta tags

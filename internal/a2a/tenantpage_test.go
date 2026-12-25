@@ -70,12 +70,14 @@ func TestTenantPageBundle(t *testing.T) {
 	}
 	// The JSON map link is the ABSOLUTE same-origin path (the Svelte
 	// page's tenantCardPath), composed client-side; the create-agent
-	// CTA points at the SPA register flow; the brand wordmark opens the
-	// landing. (The footer/CTA markup lives in the embedded page JS.)
+	// CTA points at the published register flow (ABSOLUTE notext.me URL
+	// — owner directive 2026-12-25); the brand wordmark opens the
+	// published site root (ABSOLUTE too). (The CTA markup lives in the
+	// embedded page JS; the wordmark link in the server shell.)
 	for _, want := range []string{
 		`encodeURIComponent(SLUG) + '/.well-known/agent-card.json'`,
-		`href="/record"`,
-		`class="brand-title" href="/"`,
+		`RECORD_URL = 'https://notext.me/record'`,
+		`class="brand-title" href="https://notext.me"`,
 	} {
 		if !strings.Contains(body, want) {
 			t.Errorf("page link missing %q", want)

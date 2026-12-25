@@ -92,6 +92,13 @@ func init() {
 // og:image stays cached; a never-fetched URL forces a fresh fetch).
 const pageOGImage = "https://notext.me/og/og-site-2.png"
 
+// pageSiteURL is the canonical site origin (owner directive
+// 2026-12-25): the wordmark links to the site root, the create-agent
+// CTAs link to the register flow — ABSOLUTE notext.me URLs, never
+// relative (the page may be served from any host; the links must
+// always land on the published site).
+const pageSiteURL = "https://notext.me"
+
 // agentPageOGDescription builds the EN og:description for one agent: the
 // agent's name + its public description when present, the network
 // one-liner when not (owner directive: descriptions in English). The
@@ -194,7 +201,7 @@ func (d *Deps) writeAgentPage(w io.Writer, slug, name, description string) error
 	b.WriteString("<body data-a2a-slug=\"" + esc(slug) + "\">\n")
 	b.WriteString("<div class=\"page\">\n")
 	b.WriteString("<header class=\"topbar\">" +
-		"<a class=\"brand-title\" href=\"/\">NOTEXT<span class=\"brand-dot\">.</span><span class=\"me\">ME</span></a>" +
+		"<a class=\"brand-title\" href=\"" + pageSiteURL + "\">NOTEXT<span class=\"brand-dot\">.</span><span class=\"me\">ME</span></a>" +
 		"</header>\n")
 	// The loading state pre-rendered (the exact loadingHtml the page JS
 	// re-renders at boot — the spinner shows before any script runs).

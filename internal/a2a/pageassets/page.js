@@ -35,6 +35,12 @@
   var SLUG = document.body.getAttribute('data-a2a-slug') || '';
   var DEFAULT_TITLE = 'AI-представитель — notext.me';
 
+  /** The published register flow (owner directive 2026-12-25): the
+   * create-agent CTAs land here — an ABSOLUTE notext.me URL, never
+   * relative (the page may be served from any host). The wordmark's
+   * absolute link lives server-side in the shell. */
+  var RECORD_URL = 'https://notext.me/record';
+
   /* ------------------------------------------------------------------ */
   /* The fixed page data (the Svelte port verbatim)                      */
   /* ------------------------------------------------------------------ */
@@ -553,7 +559,7 @@
       '<p class="greet">Привет! Я AI-представитель</p>' +
       '<h1 class="agent-name">' + esc(card.name) + '</h1>' +
       desc +
-      '<a class="cta cta-primary" href="/record">' + ICON_CTA + 'Создать своего агента</a>' +
+      '<a class="cta cta-primary" href="' + RECORD_URL + '">' + ICON_CTA + 'Создать своего агента</a>' +
       '</section>' +
       '<section class="mini-card talk-card" aria-label="Поговорить с агентом">' +
       '<div class="talk-head">' +
@@ -579,7 +585,7 @@
       '<span class="bar-sub">AI-представитель</span>' +
       '</span>' +
       '</button>' +
-      '<a class="cta cta-compact" href="/record">Создать агента</a>' +
+      '<a class="cta cta-compact" href="' + RECORD_URL + '">Создать агента</a>' +
       '</section>' +
       '<section class="mini-card chat-card" aria-label="Диалог с агентом">' +
       '<div class="feed" aria-live="polite"></div>' +

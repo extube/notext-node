@@ -348,9 +348,21 @@
   /* The card (agentPage.ts port)                                        */
   /* ------------------------------------------------------------------ */
 
-  /** The per-tenant JSON map URL — a RELATIVE same-origin path. */
+  /**
+   * The per-tenant JSON map URL — a RELATIVE same-origin path, form-aware
+   * (owner directive 2026-12-25). In the PATH form (notext.me/a2a/{slug}/)
+   * the card lives next to the page: /a2a/{slug}/.well-known/agent-card.json.
+   * In the SUBDOMAIN form ({slug}.notext.me) the card is looked up at the
+   * WELL-KNOWN ROOT /.well-known/agent-card.json — nginx maps that root
+   * path to the backend's /a2a/{slug}/.well-known/agent-card.json, and an
+   * A2A client that only understands the well-known root (the spec's
+   * default discovery) finds the card on the agent's own origin too.
+   */
   function cardUrl() {
-    return '/a2a/' + encodeURIComponent(SLUG) + '/.well-known/agent-card.json';
+    if (location.pathname === '/a2a' || location.pathname.indexOf('/a2a/') === 0) {
+      return '/a2a/' + encodeURIComponent(SLUG) + '/.well-known/agent-card.json';
+    }
+    return '/.well-known/agent-card.json';
   }
 
   /** The card's public `about` skill — by id or name, case-insensitive. */
